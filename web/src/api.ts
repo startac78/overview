@@ -367,6 +367,29 @@ export const api = {
     return json<Note>(res);
   },
 
+  // Fetch the complete Markdown source, including YAML frontmatter.
+  async noteRaw(path: string, signal?: AbortSignal): Promise<{ content: string; version: string }> {
+    const res = await fetch(
+      `${BASE}/note?path=${encodeURIComponent(path)}&raw=1`,
+      { signal, cache: "no-store" },
+    );
+    if (!res.ok) return json<never>(res);
+    return {
+      content: await res.text(),
+      version: (res.headers.get("ETag") ?? "").replace(/^"|"$/g, ""),
+    };
+  },
+
+  // Save the complete Markdown source without HTML/Markdown conversion.
+  async saveNoteRaw(path: string, content: string, baseVersion: string): Promise<Note> {
+    const res = await fetch(`${BASE}/note`, {
+      method: "PUT",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ path, content, baseVersion, raw: true }),
+    });
+    return json<Note>(res);
+  },
+
   async saveNote(
     path: string,
     body: string,

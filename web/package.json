@@ -29,6 +29,7 @@
     "@tiptap/starter-kit": "^2.11.5",
     "@tiptap/suggestion": "^2.27.3",
     "@tiptap/vue-3": "^2.11.5",
+    "dompurify": "^3.5.0",
     "katex": "^0.16.47",
     "lowlight": "^3.3.0",
     "marked": "^15.0.4",

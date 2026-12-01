@@ -11,6 +11,7 @@ import { compressImage } from "../media/compress";
 import type { TocItem } from "../editor/toc";
 import { t } from "../i18n";
 import { renderMermaid } from "../markdown/diagrams";
+import { renderPublicDoc } from "../markdown/doc";
 import { createTurndown, htmlToMarkdown, mdToHtml } from "../markdown/pipeline";
 import { useDialogStore } from "../stores/dialog";
 import { useSettingsStore } from "../stores/settings";
@@ -31,6 +32,11 @@ const router = useRouter();
 
 const status = ref<"idle" | "saving" | "saved">("idle");
 const dirty = ref(false);
+const markdownMode = ref(false);
+const markdownPreviewMode = ref(false);
+const markdownSource = ref("");
+const markdownDirty = ref(false);
+const markdownPreview = computed(() => renderPublicDoc(markdownSource.value).html);
 const fileInput = ref<HTMLInputElement | null>(null);
 const attachmentInput = ref<HTMLInputElement | null>(null);
 const slashMenu = ref<InstanceType<typeof SlashMenu> | null>(null);
@@ -56,6 +62,7 @@ let flashTimer: number | undefined;
 let suppress = false;
 let loading = false;
 let saveTimer: number | undefined;
+let markdownSaveTimer: number | undefined;
 let mermaidTimer: number | undefined;
 let loadSeq = 0;
 let noteAbort: AbortController | undefined;
@@ -309,9 +316,14 @@ async function load(path: string) {
   noteAbort = controller;
   try {
     const loaded = await store.openNote(path, controller.signal);
+    const raw = await api.noteRaw(path, controller.signal);
     // A newer note was opened while this request was in flight — drop it.
     if (seq !== loadSeq || !editor.value) return;
-    baseVersion = loaded.version;
+    markdownSource.value = raw.content;
+    markdownDirty.value = false;
+    markdownMode.value = false;
+    markdownPreviewMode.value = false;
+    baseVersion = raw.version || loaded.version;
     isPublic.value = loaded.public;
     window.clearTimeout(saveTimer);
     loading = true;
@@ -366,8 +378,9 @@ watch(
   async ([path], [oldPath]) => {
     if (!editor.value || !path) return;
     if (oldPath && oldPath !== path) {
-      // Persist the previous note in the background so switching stays snappy.
+      // Persist both editor modes before switching notes.
       void flush();
+      void flushMarkdown();
     }
     await load(path);
     currentPath = path;
@@ -380,6 +393,104 @@ function scheduleSave() {
   status.value = "idle";
   window.clearTimeout(saveTimer);
   saveTimer = window.setTimeout(() => void flush(), 700);
+}
+
+function scheduleMarkdownSave() {
+  status.value = "idle";
+  markdownDirty.value = true;
+  window.clearTimeout(markdownSaveTimer);
+  markdownSaveTimer = window.setTimeout(() => void flushMarkdown(), 700);
+}
+
+async function flushMarkdown() {
+  if (!markdownDirty.value || !currentPath) return;
+  window.clearTimeout(markdownSaveTimer);
+  const path = currentPath;
+  const version = baseVersion;
+  const content = markdownSource.value;
+  const previousTitle = store.note?.title;
+  markdownDirty.value = false;
+  status.value = "saving";
+
+  try {
+    const saved = await api.saveNoteRaw(path, content, version);
+    store.applySaved(saved);
+    if (currentPath === path) {
+      baseVersion = saved.version;
+      status.value = "saved";
+    }
+    if (saved.title !== previousTitle) {
+      await store.refreshTree();
+    }
+  } catch (e) {
+    if (currentPath === path) {
+      markdownDirty.value = true;
+      status.value = "idle";
+    }
+    if (e instanceof ApiError && e.status === 409) {
+      await dialogs.askConfirm(
+        t("editor.saveConflictTitle"),
+        t("editor.saveConflictMessage"),
+        false,
+      );
+    } else {
+      await dialogs.askConfirm(t("editor.saveFailed"), (e as Error).message, false);
+    }
+  }
+}
+
+async function toggleMarkdownMode() {
+  if (!markdownMode.value) {
+    await flush();
+    if (dirty.value) return;
+    try {
+      const raw = await api.noteRaw(currentPath);
+      markdownSource.value = raw.content;
+      baseVersion = raw.version || baseVersion;
+      markdownPreviewMode.value = false;
+      markdownMode.value = true;
+    } catch (e) {
+      await dialogs.askConfirm(t("editor.saveFailed"), (e as Error).message, false);
+    }
+    return;
+  }
+
+  await flushMarkdown();
+  if (markdownDirty.value) return;
+
+  try {
+    const loaded = await store.openNote(currentPath);
+    baseVersion = loaded.version;
+    loading = true;
+    suppress = true;
+    editor.value?.commands.setContent(mdToHtml(loaded.body), false);
+    suppress = false;
+    syncAiContent();
+    dirty.value = false;
+    markdownMode.value = false;
+    markdownPreviewMode.value = false;
+    await nextTick();
+    loading = false;
+    scheduleMermaid();
+  } catch (e) {
+    loading = false;
+    await dialogs.askConfirm(t("editor.saveFailed"), (e as Error).message, false);
+  }
+}
+
+function downloadMarkdown() {
+  const blob = new Blob([markdownSource.value], {
+    type: "text/markdown;charset=utf-8",
+  });
+  const url = URL.createObjectURL(blob);
+  const anchor = document.createElement("a");
+  const name = (currentPath.split("/").pop() || "note.md").replace(/\.md$/i, "");
+  anchor.href = url;
+  anchor.download = `${name}.md`;
+  document.body.appendChild(anchor);
+  anchor.click();
+  anchor.remove();
+  URL.revokeObjectURL(url);
 }
 
 async function flush() {
@@ -581,6 +692,7 @@ onMounted(async () => {
 });
 onBeforeUnmount(() => {
   window.clearTimeout(saveTimer);
+  window.clearTimeout(markdownSaveTimer);
   window.clearTimeout(flashTimer);
   window.clearTimeout(mermaidTimer);
   noteAbort?.abort();
@@ -596,6 +708,29 @@ onBeforeUnmount(() => {
     <div class="note-bar">
       <div class="note-bar-title">{{ store.note?.title || store.note?.path }}</div>
       <div class="note-bar-actions">
+        <button
+          :class="{ on: markdownMode }"
+          title="Markdown 원문 편집 모드 전환"
+          @click="toggleMarkdownMode"
+        >
+          {{ markdownMode ? "편집기로 돌아가기" : "Markdown" }}
+        </button>
+        <template v-if="markdownMode">
+          <button
+            :class="{ on: !markdownPreviewMode }"
+            @click="markdownPreviewMode = false"
+          >
+            원문
+          </button>
+          <button
+            :class="{ on: markdownPreviewMode }"
+            @click="markdownPreviewMode = true"
+          >
+            Preview
+          </button>
+          <button @click="void flushMarkdown()">저장</button>
+          <button @click="downloadMarkdown">.md 다운로드</button>
+        </template>
         <button
           class="note-bar-public"
           :title="t('editor.publicPage')"
@@ -842,7 +977,24 @@ onBeforeUnmount(() => {
             }}
           </span>
         </div>
-        <div ref="scrollEl" class="editor-scroll">
+        <div v-if="markdownMode" class="editor-scroll markdown-mode">
+          <div class="editor-crumb">{{ store.note?.path }}</div>
+          <textarea
+            v-if="!markdownPreviewMode"
+            class="markdown-source"
+            :value="markdownSource"
+            spellcheck="false"
+            aria-label="Markdown 원문 편집"
+            placeholder="Markdown 원문을 붙여넣으세요."
+            @input="markdownSource = ($event.target as HTMLTextAreaElement).value; scheduleMarkdownSave()"
+          />
+          <div
+            v-else
+            class="markdown-preview prose"
+            v-html="markdownPreview"
+          />
+        </div>
+        <div v-else ref="scrollEl" class="editor-scroll">
           <div class="editor-crumb">{{ store.note?.path }}</div>
           <EditorContent :editor="editor" />
         </div>

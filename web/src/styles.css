@@ -3597,3 +3597,37 @@ html[data-focus="on"] .note-bar::after {
     background: var(--accent-soft);
   }
 }
+
+/* Raw Markdown source editor and rendered preview */
+.markdown-mode {
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+}
+
+.markdown-source {
+  display: block;
+  flex: 1;
+  width: 100%;
+  min-height: 65vh;
+  resize: vertical;
+  border: 1px solid var(--border, #d0d0d0);
+  border-radius: 8px;
+  padding: 18px;
+  background: var(--surface, transparent);
+  color: inherit;
+  font-family: "SFMono-Regular", Consolas, "Liberation Mono", monospace;
+  font-size: 13px;
+  line-height: 1.65;
+  tab-size: 2;
+  white-space: pre;
+  overflow: auto;
+}
+
+.markdown-preview {
+  width: 100%;
+  max-width: 900px;
+  margin: 0 auto;
+  padding-bottom: 80px;
+  overflow-wrap: anywhere;
+}

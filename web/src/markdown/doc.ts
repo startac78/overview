@@ -4,6 +4,7 @@
 // with heading anchors plus a heading list for the "On this page" outline.
 
 import { marked } from "marked";
+import DOMPurify from "dompurify";
 import { resolveAssetSrc } from "./assets";
 import { mermaidToDivs } from "./diagrams";
 import { footnotesToHtml } from "./footnotes";
@@ -100,5 +101,5 @@ export function renderPublicDoc(markdown: string): RenderedDoc {
     return `<h${level} id="${id}">${inner}</h${level}>`;
   });
 
-  return { html: out, headings };
+  return { html: DOMPurify.sanitize(out), headings };
 }
