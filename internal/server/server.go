@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/Overview-Note/overview/internal/agent"
+	"github.com/Overview-Note/overview/internal/aimodel"
 	"github.com/Overview-Note/overview/internal/conversation"
 	"github.com/Overview-Note/overview/internal/core"
 	"github.com/Overview-Note/overview/internal/service"
@@ -32,6 +33,7 @@ type Options struct {
 	AI             *service.AIService
 	Agent          *agent.Agent
 	Conversations  *conversation.Store // nil disables /ai/conversations
+	Models         *aimodel.Registry   // nil disables /ai/models
 	Mail           *service.MailService
 	Site           *service.SiteService
 	Storage        *service.StorageService
@@ -251,6 +253,12 @@ func (s *Server) routes() {
 	s.mux.HandleFunc("POST "+base+"/ai/agent", s.handleAgent)
 	s.mux.HandleFunc("POST "+base+"/ai/agent/confirm", s.handleAgentConfirm)
 	s.mux.HandleFunc("POST "+base+"/ai/agent/stop", s.handleAgentStop)
+
+	// AI Workspace model selection.
+	s.mux.HandleFunc("GET "+base+"/ai/models", s.handleAIModelList)
+	s.mux.HandleFunc("POST "+base+"/ai/models", s.handleAIModelAdd)
+	s.mux.HandleFunc("PUT "+base+"/ai/models/active", s.handleAIModelActive)
+	s.mux.HandleFunc("DELETE "+base+"/ai/models/{id}", s.handleAIModelDelete)
 
 	// AI Workspace conversations (Markdown-backed persistence).
 	s.mux.HandleFunc("GET "+base+"/ai/conversations", s.handleConversationList)

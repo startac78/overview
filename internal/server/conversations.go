@@ -8,7 +8,9 @@ import (
 	"strings"
 
 	"github.com/Overview-Note/overview/internal/ai"
+	"github.com/Overview-Note/overview/internal/aimodel"
 	"github.com/Overview-Note/overview/internal/conversation"
+	"github.com/Overview-Note/overview/internal/core"
 )
 
 // AI Workspace conversations. They are stored as Markdown files separate from
@@ -26,6 +28,9 @@ type conversationMessageRequest struct {
 	// with a user message (for example after an AI failure), the assistant
 	// reply to that message is generated again without adding a new message.
 	Content string `json:"content"`
+	// Model picks the model that answers: "default" or the id of an added
+	// model. When empty, the model that was selected last is used.
+	Model string `json:"model"`
 }
 
 func (s *Server) conversationStore(w http.ResponseWriter) (*conversation.Store, bool) {
@@ -104,15 +109,41 @@ func (s *Server) handleConversationMessage(w http.ResponseWriter, r *http.Reques
 	if !ok {
 		return
 	}
-	if s.opts.AI == nil || !s.opts.AI.Enabled() {
-		writeError(w, http.StatusServiceUnavailable, "AI is not configured")
-		return
-	}
 	var req conversationMessageRequest
 	r.Body = http.MaxBytesReader(w, r.Body, maxConversationBody)
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		writeError(w, http.StatusBadRequest, "invalid json body")
 		return
+	}
+
+	ctx := r.Context()
+	modelID := strings.TrimSpace(req.Model)
+	if modelID == "" {
+		modelID = aimodel.DefaultID
+		if s.opts.Models != nil {
+			if active, err := s.opts.Models.Active(ctx); err == nil {
+				modelID = active
+			}
+		}
+	} else if modelID != aimodel.DefaultID {
+		exists := false
+		if s.opts.Models != nil {
+			exists, _ = s.opts.Models.Exists(ctx, modelID)
+		}
+		if !exists {
+			writeError(w, http.StatusBadRequest, "unknown model")
+			return
+		}
+	}
+	if modelID == aimodel.DefaultID && (s.opts.AI == nil || !s.opts.AI.Enabled()) {
+		writeError(w, http.StatusServiceUnavailable, "AI is not configured")
+		return
+	}
+	// Selecting a model in a request also remembers it for the next visit.
+	if req.Model != "" && s.opts.Models != nil {
+		if err := s.opts.Models.SetActive(ctx, modelID); err != nil {
+			s.logger.Warn("remember active model", "model", modelID, "error", err)
+		}
 	}
 
 	id := r.PathValue("id")
@@ -138,20 +169,27 @@ func (s *Server) handleConversationMessage(w http.ResponseWriter, r *http.Reques
 	for _, m := range conv.Messages {
 		history = append(history, ai.Message{Role: m.Role, Content: m.Content})
 	}
-	reply, err := s.opts.AI.Chat(r.Context(), history)
+	reply, modelName, err := s.chatWithModel(ctx, modelID, history)
 	if err != nil {
-		s.logger.Warn("conversation ai request failed", "conversation", id, "error", err)
-		writeError(w, http.StatusBadGateway, err.Error())
+		s.logger.Warn("conversation ai request failed", "conversation", id, "model", modelName, "error", err)
+		switch {
+		case ai.IsLimitError(err):
+			writeErrorCode(w, http.StatusTooManyRequests, "ai_limit", limitMessage(modelName, err))
+		case errors.Is(err, core.ErrNotFound), errors.Is(err, core.ErrInvalid):
+			s.writeDomainError(w, err)
+		default:
+			writeError(w, http.StatusBadGateway, err.Error())
+		}
 		return
 	}
 	if strings.TrimSpace(reply) == "" {
 		writeError(w, http.StatusBadGateway, "AI returned an empty reply")
 		return
 	}
-	conv, err = store.Append(id, conversation.RoleAssistant, reply)
+	conv, err = store.AppendWithModel(id, conversation.RoleAssistant, reply, modelName)
 	if err != nil {
 		s.writeDomainError(w, err)
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"conversation": conv, "reply": reply})
+	writeJSON(w, http.StatusOK, map[string]any{"conversation": conv, "reply": reply, "model": modelName})
 }

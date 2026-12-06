@@ -18,6 +18,7 @@ import (
 	"time"
 
 	"github.com/Overview-Note/overview/internal/agent"
+	"github.com/Overview-Note/overview/internal/aimodel"
 	"github.com/Overview-Note/overview/internal/config"
 	"github.com/Overview-Note/overview/internal/conversation"
 	"github.com/Overview-Note/overview/internal/core"
@@ -266,6 +267,8 @@ func (a *App) build() error {
 		convStore = nil
 	}
 
+	modelRegistry := aimodel.New(idx)
+
 	a.server = server.New(svc, server.Options{
 		MaxUploadBytes: cfg.MaxUploadMB << 20,
 		Static:         staticFS,
@@ -278,6 +281,7 @@ func (a *App) build() error {
 		AI:             aiSvc,
 		Agent:          agt,
 		Conversations:  convStore,
+		Models:         modelRegistry,
 		Mail:           mailSvc,
 		Site:           siteSvc,
 		Storage:        storageSvc,

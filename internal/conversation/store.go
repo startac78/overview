@@ -84,6 +84,9 @@ type Message struct {
 	Role    string    `json:"role"`
 	Content string    `json:"content"`
 	At      time.Time `json:"at"`
+	// Model is the provider model that produced an assistant message. It is
+	// empty for user messages and for messages saved before it was recorded.
+	Model string `json:"model,omitempty"`
 }
 
 // Conversation is a Summary together with its messages.
@@ -95,7 +98,8 @@ type Conversation struct {
 var (
 	idPattern     = regexp.MustCompile(`^[0-9A-HJKMNP-TV-Z]{26}$`)
 	escapePattern = regexp.MustCompile(`^\\*` + regexp.QuoteMeta(strings.TrimSpace(markerPrefix)))
-	markerPattern = regexp.MustCompile(`^<!-- overview:message role=(user|assistant) at=(\S+) -->$`)
+	markerPattern = regexp.MustCompile(`^<!-- overview:message role=(user|assistant) at=(\S+)(?: model=(\S+))? -->$`)
+	modelUnsafe   = regexp.MustCompile(`[^A-Za-z0-9._:/@+\-]`)
 )
 
 const crockford = "0123456789ABCDEFGHJKMNPQRSTVWXYZ"
@@ -194,6 +198,12 @@ func (s *Store) List() ([]Summary, error) {
 // The first user message also names a conversation that still has the default
 // title.
 func (s *Store) Append(id, role, content string) (Conversation, error) {
+	return s.AppendWithModel(id, role, content, "")
+}
+
+// AppendWithModel is Append that also records the model that produced an
+// assistant message. The model name is reduced to marker-safe characters.
+func (s *Store) AppendWithModel(id, role, content, model string) (Conversation, error) {
 	if role != RoleUser && role != RoleAssistant {
 		return Conversation{}, core.Invalidf("role must be %q or %q", RoleUser, RoleAssistant)
 	}
@@ -217,7 +227,10 @@ func (s *Store) Append(id, role, content string) (Conversation, error) {
 			c.Title = t
 		}
 	}
-	c.Messages = append(c.Messages, Message{Role: role, Content: content, At: now})
+	if role != RoleAssistant {
+		model = ""
+	}
+	c.Messages = append(c.Messages, Message{Role: role, Content: content, At: now, Model: cleanModel(model)})
 	c.Updated = now
 	if err := s.write(c); err != nil {
 		return Conversation{}, err
@@ -333,7 +346,11 @@ func render(c Conversation) []byte {
 		if m.Role == RoleAssistant {
 			heading = "Assistant"
 		}
-		fmt.Fprintf(&b, "\n%srole=%s at=%s -->\n## %s\n\n", markerPrefix, m.Role, m.At.UTC().Format(time.RFC3339), heading)
+		modelAttr := ""
+		if m.Model != "" {
+			modelAttr = " model=" + m.Model
+		}
+		fmt.Fprintf(&b, "\n%srole=%s at=%s%s -->\n## %s\n\n", markerPrefix, m.Role, m.At.UTC().Format(time.RFC3339), modelAttr, heading)
 		for _, line := range strings.Split(m.Content, "\n") {
 			if escapePattern.MatchString(line) {
 				line = `\` + line
@@ -460,7 +477,7 @@ func parse(id string, data []byte) (Conversation, error) {
 			if err != nil {
 				return Conversation{}, fmt.Errorf("conversation %s: bad message time", id)
 			}
-			cur = &Message{Role: m[1], At: at.UTC()}
+			cur = &Message{Role: m[1], At: at.UTC(), Model: m[3]}
 			i++ // skip the "## Role" heading that follows the marker
 			continue
 		}
@@ -481,6 +498,16 @@ func normalizeContent(s string) string {
 	s = strings.ReplaceAll(s, "\r", "\n")
 	s = strings.TrimLeft(s, "\n")
 	return strings.TrimRight(s, " \t\n")
+}
+
+// cleanModel makes a model name safe to store in a message marker: only
+// letters, digits and . _ : / @ + - survive, and it is capped at 100 bytes.
+func cleanModel(s string) string {
+	s = modelUnsafe.ReplaceAllString(strings.TrimSpace(s), "_")
+	if len(s) > 100 {
+		s = s[:100]
+	}
+	return s
 }
 
 func cleanTitle(s string) string {

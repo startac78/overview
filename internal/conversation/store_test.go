@@ -277,3 +277,40 @@ func TestNewIDFormatAndOrder(t *testing.T) {
 		t.Fatalf("ids not valid/sortable: %s %s", a, b)
 	}
 }
+
+func TestModelRecordedAndOldFormatStillParses(t *testing.T) {
+	s := newStore(t)
+	c, _ := s.Create("")
+	c, _ = s.Append(c.ID, RoleUser, "질문")
+	c, err := s.AppendWithModel(c.ID, RoleAssistant, "답변", "@cf/meta/llama-3.3-70b-instruct")
+	if err != nil {
+		t.Fatal(err)
+	}
+	// A model on a user message is ignored; unsafe characters are replaced.
+	c, _ = s.AppendWithModel(c.ID, RoleUser, "다시", "ignored")
+	c, _ = s.AppendWithModel(c.ID, RoleAssistant, "또 답변", "weird name --> x")
+	got, err := s.Get(c.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	models := []string{got.Messages[0].Model, got.Messages[1].Model, got.Messages[2].Model, got.Messages[3].Model}
+	want := []string{"", "@cf/meta/llama-3.3-70b-instruct", "", "weird_name_--__x"}
+	for i := range want {
+		if models[i] != want[i] {
+			t.Errorf("message %d model = %q, want %q", i, models[i], want[i])
+		}
+	}
+	if got.Messages[1].Content != "답변" || got.Messages[3].Content != "또 답변" {
+		t.Fatalf("content damaged: %+v", got.Messages)
+	}
+
+	// A file written before models were recorded must still load.
+	old := "---\nid: 01ARZ3NDEKTSV4RRFFQ69G5FAV\ntitle: \"old\"\ncreated: \"2026-12-06T02:00:00Z\"\nupdated: \"2026-12-06T02:00:00Z\"\ntype: conversation\nstatus: active\n---\n\n# Conversation\n\n<!-- overview:message role=user at=2026-12-06T02:00:00Z -->\n## User\n\nhello\n\n<!-- overview:message role=assistant at=2026-12-06T02:00:05Z -->\n## Assistant\n\nhi\n"
+	if err := os.WriteFile(filepath.Join(s.Dir(), "01ARZ3NDEKTSV4RRFFQ69G5FAV.md"), []byte(old), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	oldConv, err := s.Get("01ARZ3NDEKTSV4RRFFQ69G5FAV")
+	if err != nil || len(oldConv.Messages) != 2 || oldConv.Messages[1].Content != "hi" || oldConv.Messages[1].Model != "" {
+		t.Fatalf("old format: %+v %v", oldConv, err)
+	}
+}

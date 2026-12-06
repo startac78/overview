@@ -21,6 +21,41 @@ import (
 // rejects a request because it does not support tool/function calling.
 var ErrToolsUnsupported = errors.New("ai provider does not support tool calling")
 
+// StatusError is returned when the provider answers with a non-2xx status. Its
+// message is identical to the error Chat returned before it was typed.
+type StatusError struct {
+	Status int
+	Body   string
+}
+
+func (e *StatusError) Error() string {
+	return fmt.Sprintf("ai provider returned %d: %s", e.Status, e.Body)
+}
+
+// IsLimitError reports whether err looks like the provider refusing the request
+// because a usage limit or rate limit was reached. It is a best-effort
+// classification: 429 and 402 always count, and a few other client errors count
+// when the provider's message talks about quota or limits. Providers word these
+// errors differently, so callers should still show the provider's own message.
+func IsLimitError(err error) bool {
+	var se *StatusError
+	if !errors.As(err, &se) {
+		return false
+	}
+	switch se.Status {
+	case 429, 402:
+		return true
+	case 400, 403:
+		b := strings.ToLower(se.Body)
+		for _, k := range []string{"rate limit", "quota", "exceeded", "too many requests", "neurons", "insufficient", "credit"} {
+			if strings.Contains(b, k) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 // Message is a single chat message.
 type Message struct {
 	Role    string `json:"role"` // system | user | assistant
@@ -141,7 +176,7 @@ func (c *Client) Chat(ctx context.Context, messages []Message, temperature float
 		return "", err
 	}
 	if resp.StatusCode >= 300 {
-		return "", fmt.Errorf("ai provider returned %d: %s", resp.StatusCode, strings.TrimSpace(string(body)))
+		return "", &StatusError{Status: resp.StatusCode, Body: strings.TrimSpace(string(body))}
 	}
 
 	var parsed chatResponse
