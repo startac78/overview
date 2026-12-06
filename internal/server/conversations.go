@@ -1,0 +1,157 @@
+package server
+
+import (
+	"encoding/json"
+	"errors"
+	"io"
+	"net/http"
+	"strings"
+
+	"github.com/Overview-Note/overview/internal/ai"
+	"github.com/Overview-Note/overview/internal/conversation"
+)
+
+// AI Workspace conversations. They are stored as Markdown files separate from
+// the notes vault and are never promoted into Knowledge documents implicitly.
+// The existing stateless /ai/chat endpoint is unchanged.
+
+const maxConversationBody = 2 << 20
+
+type conversationCreateRequest struct {
+	Title string `json:"title"`
+}
+
+type conversationMessageRequest struct {
+	// Content is the user message. When empty and the conversation already ends
+	// with a user message (for example after an AI failure), the assistant
+	// reply to that message is generated again without adding a new message.
+	Content string `json:"content"`
+}
+
+func (s *Server) conversationStore(w http.ResponseWriter) (*conversation.Store, bool) {
+	if s.opts.Conversations == nil {
+		writeError(w, http.StatusServiceUnavailable, "conversation storage is not available")
+		return nil, false
+	}
+	return s.opts.Conversations, true
+}
+
+func (s *Server) handleConversationList(w http.ResponseWriter, r *http.Request) {
+	store, ok := s.conversationStore(w)
+	if !ok {
+		return
+	}
+	list, err := store.List()
+	if err != nil {
+		s.writeDomainError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"conversations": list})
+}
+
+func (s *Server) handleConversationCreate(w http.ResponseWriter, r *http.Request) {
+	store, ok := s.conversationStore(w)
+	if !ok {
+		return
+	}
+	var req conversationCreateRequest
+	r.Body = http.MaxBytesReader(w, r.Body, maxConversationBody)
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil && !errors.Is(err, io.EOF) { // an empty body is allowed
+		writeError(w, http.StatusBadRequest, "invalid json body")
+		return
+	}
+	c, err := store.Create(req.Title)
+	if err != nil {
+		s.writeDomainError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusCreated, c)
+}
+
+func (s *Server) handleConversationGet(w http.ResponseWriter, r *http.Request) {
+	store, ok := s.conversationStore(w)
+	if !ok {
+		return
+	}
+	c, err := store.Get(r.PathValue("id"))
+	if err != nil {
+		s.writeDomainError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, c)
+}
+
+func (s *Server) handleConversationDelete(w http.ResponseWriter, r *http.Request) {
+	store, ok := s.conversationStore(w)
+	if !ok {
+		return
+	}
+	if err := store.Delete(r.PathValue("id")); err != nil {
+		s.writeDomainError(w, err)
+		return
+	}
+	w.WriteHeader(http.StatusNoContent)
+}
+
+// handleConversationMessage appends a user message, asks the configured AI for
+// a reply using the stored history, and appends that reply.
+//
+// Failure policy: the user message is saved before the AI is called. If the AI
+// request fails, the user message stays, nothing is written for the failure,
+// and the client may retry by posting an empty content.
+func (s *Server) handleConversationMessage(w http.ResponseWriter, r *http.Request) {
+	store, ok := s.conversationStore(w)
+	if !ok {
+		return
+	}
+	if s.opts.AI == nil || !s.opts.AI.Enabled() {
+		writeError(w, http.StatusServiceUnavailable, "AI is not configured")
+		return
+	}
+	var req conversationMessageRequest
+	r.Body = http.MaxBytesReader(w, r.Body, maxConversationBody)
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid json body")
+		return
+	}
+
+	id := r.PathValue("id")
+	var (
+		conv conversation.Conversation
+		err  error
+	)
+	if req.Content == "" {
+		conv, err = store.Get(id)
+		if err == nil && (len(conv.Messages) == 0 || conv.Messages[len(conv.Messages)-1].Role != conversation.RoleUser) {
+			writeError(w, http.StatusBadRequest, "content is required")
+			return
+		}
+	} else {
+		conv, err = store.Append(id, conversation.RoleUser, req.Content)
+	}
+	if err != nil {
+		s.writeDomainError(w, err)
+		return
+	}
+
+	history := make([]ai.Message, 0, len(conv.Messages))
+	for _, m := range conv.Messages {
+		history = append(history, ai.Message{Role: m.Role, Content: m.Content})
+	}
+	reply, err := s.opts.AI.Chat(r.Context(), history)
+	if err != nil {
+		s.logger.Warn("conversation ai request failed", "conversation", id, "error", err)
+		writeError(w, http.StatusBadGateway, err.Error())
+		return
+	}
+	if strings.TrimSpace(reply) == "" {
+		writeError(w, http.StatusBadGateway, "AI returned an empty reply")
+		return
+	}
+	conv, err = store.Append(id, conversation.RoleAssistant, reply)
+	if err != nil {
+		s.writeDomainError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"conversation": conv, "reply": reply})
+}

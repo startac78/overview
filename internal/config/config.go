@@ -15,6 +15,7 @@ type Config struct {
 	DBPath       string
 	HistoryDir   string
 	TrashDir     string
+	ConvDir      string // AI Workspace conversations (Markdown), apart from notes
 	MaxUploadMB  int64
 	HistoryKeep  int
 	LogLevel     string
@@ -107,6 +108,7 @@ func Load() Config {
 		DBPath:       env("OVERVIEW_DB", filepath.Join(dataDir, "overview.db")),
 		HistoryDir:   filepath.Join(dataDir, ".history"),
 		TrashDir:     filepath.Join(dataDir, ".trash"),
+		ConvDir:      filepath.Join(dataDir, "ai", "conversations"),
 		MaxUploadMB:  maxUpload,
 		HistoryKeep:  historyKeep,
 		LogLevel:     env("OVERVIEW_LOG_LEVEL", "info"),
@@ -161,5 +163,6 @@ func (c Config) WithDataDir(dataDir string) Config {
 	c.DBPath = filepath.Join(dataDir, "overview.db")
 	c.HistoryDir = filepath.Join(dataDir, ".history")
 	c.TrashDir = filepath.Join(dataDir, ".trash")
+	c.ConvDir = filepath.Join(dataDir, "ai", "conversations")
 	return c
 }

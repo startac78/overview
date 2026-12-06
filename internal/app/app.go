@@ -19,6 +19,7 @@ import (
 
 	"github.com/Overview-Note/overview/internal/agent"
 	"github.com/Overview-Note/overview/internal/config"
+	"github.com/Overview-Note/overview/internal/conversation"
 	"github.com/Overview-Note/overview/internal/core"
 	"github.com/Overview-Note/overview/internal/history"
 	"github.com/Overview-Note/overview/internal/index"
@@ -258,6 +259,13 @@ func (a *App) build() error {
 		a.logger.Warn("load storage settings", "error", err)
 	}
 
+	convStore := conversation.New(cfg.ConvDir)
+	if err := convStore.EnsureDir(); err != nil {
+		// Conversation storage is optional: without it the endpoints answer 503.
+		a.logger.Warn("conversation storage unavailable", "dir", cfg.ConvDir, "error", err)
+		convStore = nil
+	}
+
 	a.server = server.New(svc, server.Options{
 		MaxUploadBytes: cfg.MaxUploadMB << 20,
 		Static:         staticFS,
@@ -269,6 +277,7 @@ func (a *App) build() error {
 		MCP:            mcpHandler,
 		AI:             aiSvc,
 		Agent:          agt,
+		Conversations:  convStore,
 		Mail:           mailSvc,
 		Site:           siteSvc,
 		Storage:        storageSvc,

@@ -1,0 +1,525 @@
+// Package conversation persists AI Workspace conversations as Markdown files.
+//
+// Each conversation is one file, <id>.md, under a dedicated directory that is
+// separate from the notes vault. The file is the single source of truth: list
+// metadata is read from the frontmatter and the message count is derived from
+// the body, so there is no separate index that can drift out of sync.
+//
+// File layout:
+//
+//	---
+//	id: 01J...
+//	title: "..."
+//	created: "2026-12-06T01:00:00Z"
+//	updated: "2026-12-06T01:10:00Z"
+//	type: conversation
+//	status: active
+//	---
+//
+//	# Conversation
+//
+//	<!-- overview:message role=user at=2026-12-06T01:00:00Z -->
+//	## User
+//
+//	message text
+//
+//	<!-- overview:message role=assistant at=2026-12-06T01:00:05Z -->
+//	## Assistant
+//
+//	reply text
+//
+// Messages are delimited only by the HTML comment marker, so message bodies may
+// contain headings, "---" or code fences freely. A body line that itself starts
+// with the marker is escaped with a leading backslash on write and unescaped on
+// read.
+package conversation
+
+import (
+	"bufio"
+	"bytes"
+	"crypto/rand"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"math/big"
+	"os"
+	"path/filepath"
+	"regexp"
+	"sort"
+	"strings"
+	"sync"
+	"time"
+	"unicode/utf8"
+
+	"github.com/Overview-Note/overview/internal/core"
+)
+
+const (
+	RoleUser      = "user"
+	RoleAssistant = "assistant"
+
+	StatusActive = "active"
+
+	// DefaultTitle is used until the first user message names the conversation.
+	DefaultTitle = "New conversation"
+
+	MaxTitleRunes   = 120
+	MaxMessageBytes = 256 << 10
+
+	trashDirName = ".trash"
+	markerPrefix = "<!-- overview:message "
+)
+
+// Summary is the metadata of a conversation as stored in its frontmatter.
+type Summary struct {
+	ID      string    `json:"id"`
+	Title   string    `json:"title"`
+	Created time.Time `json:"created"`
+	Updated time.Time `json:"updated"`
+	Status  string    `json:"status"`
+}
+
+// Message is a single user or assistant turn. System prompts are never stored.
+type Message struct {
+	Role    string    `json:"role"`
+	Content string    `json:"content"`
+	At      time.Time `json:"at"`
+}
+
+// Conversation is a Summary together with its messages.
+type Conversation struct {
+	Summary
+	Messages []Message `json:"messages"`
+}
+
+var (
+	idPattern     = regexp.MustCompile(`^[0-9A-HJKMNP-TV-Z]{26}$`)
+	escapePattern = regexp.MustCompile(`^\\*` + regexp.QuoteMeta(strings.TrimSpace(markerPrefix)))
+	markerPattern = regexp.MustCompile(`^<!-- overview:message role=(user|assistant) at=(\S+) -->$`)
+)
+
+const crockford = "0123456789ABCDEFGHJKMNPQRSTVWXYZ"
+
+// ValidID reports whether id is a well-formed conversation ID (a ULID). Only
+// valid IDs are ever turned into file paths.
+func ValidID(id string) bool { return idPattern.MatchString(id) }
+
+// Store reads and writes conversation files in a single directory.
+type Store struct {
+	dir string
+	mu  sync.RWMutex
+	now func() time.Time
+}
+
+// New returns a Store rooted at dir. Call EnsureDir to create the directory.
+func New(dir string) *Store {
+	return &Store{dir: dir, now: func() time.Time { return time.Now().UTC() }}
+}
+
+// Dir returns the directory holding the conversation files.
+func (s *Store) Dir() string { return s.dir }
+
+// EnsureDir creates the conversation directory if it does not exist.
+func (s *Store) EnsureDir() error { return os.MkdirAll(s.dir, 0o755) }
+
+// Create starts a new, empty conversation. An empty title becomes DefaultTitle
+// and is replaced by the first user message.
+func (s *Store) Create(title string) (Conversation, error) {
+	title = cleanTitle(title)
+	if title == "" {
+		title = DefaultTitle
+	}
+	id, err := newID(s.now())
+	if err != nil {
+		return Conversation{}, err
+	}
+	now := s.now().Truncate(time.Second)
+	c := Conversation{
+		Summary:  Summary{ID: id, Title: title, Created: now, Updated: now, Status: StatusActive},
+		Messages: []Message{},
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if err := s.write(c); err != nil {
+		return Conversation{}, err
+	}
+	return c, nil
+}
+
+// Get loads a conversation with all of its messages.
+func (s *Store) Get(id string) (Conversation, error) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.read(id)
+}
+
+// List returns conversation summaries, most recently updated first. Files that
+// are not valid conversations are skipped rather than failing the listing.
+func (s *Store) List() ([]Summary, error) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	entries, err := os.ReadDir(s.dir)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return []Summary{}, nil
+		}
+		return nil, err
+	}
+	out := make([]Summary, 0, len(entries))
+	for _, e := range entries {
+		name := e.Name()
+		if e.IsDir() || !strings.HasSuffix(name, ".md") {
+			continue
+		}
+		id := strings.TrimSuffix(name, ".md")
+		if !ValidID(id) {
+			continue
+		}
+		sum, err := readSummary(filepath.Join(s.dir, name), id)
+		if err != nil {
+			continue
+		}
+		out = append(out, sum)
+	}
+	sort.Slice(out, func(i, j int) bool {
+		if !out[i].Updated.Equal(out[j].Updated) {
+			return out[i].Updated.After(out[j].Updated)
+		}
+		return out[i].ID > out[j].ID
+	})
+	return out, nil
+}
+
+// Append adds a message to a conversation and returns the updated conversation.
+// The first user message also names a conversation that still has the default
+// title.
+func (s *Store) Append(id, role, content string) (Conversation, error) {
+	if role != RoleUser && role != RoleAssistant {
+		return Conversation{}, core.Invalidf("role must be %q or %q", RoleUser, RoleAssistant)
+	}
+	content = normalizeContent(content)
+	if content == "" {
+		return Conversation{}, core.Invalidf("content is required")
+	}
+	if len(content) > MaxMessageBytes {
+		return Conversation{}, core.Invalidf("content exceeds %d bytes", MaxMessageBytes)
+	}
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	c, err := s.read(id)
+	if err != nil {
+		return Conversation{}, err
+	}
+	now := s.now().Truncate(time.Second)
+	if role == RoleUser && c.Title == DefaultTitle && len(c.Messages) == 0 {
+		if t := titleFrom(content); t != "" {
+			c.Title = t
+		}
+	}
+	c.Messages = append(c.Messages, Message{Role: role, Content: content, At: now})
+	c.Updated = now
+	if err := s.write(c); err != nil {
+		return Conversation{}, err
+	}
+	return c, nil
+}
+
+// Delete removes a conversation from the active set. It is a soft delete: the
+// file moves to a .trash subdirectory so it can be recovered manually.
+func (s *Store) Delete(id string) error {
+	src, err := s.path(id)
+	if err != nil {
+		return err
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if _, err := os.Stat(src); err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return core.ErrNotFound
+		}
+		return err
+	}
+	trash := filepath.Join(s.dir, trashDirName)
+	if err := os.MkdirAll(trash, 0o755); err != nil {
+		return err
+	}
+	dst := filepath.Join(trash, id+".md")
+	if _, err := os.Stat(dst); err == nil {
+		dst = filepath.Join(trash, fmt.Sprintf("%s.%d.md", id, s.now().UnixNano()))
+	}
+	return os.Rename(src, dst)
+}
+
+// --- internals -------------------------------------------------------------
+
+func (s *Store) path(id string) (string, error) {
+	if !ValidID(id) {
+		return "", core.Invalidf("invalid conversation id")
+	}
+	return filepath.Join(s.dir, id+".md"), nil
+}
+
+func (s *Store) read(id string) (Conversation, error) {
+	p, err := s.path(id)
+	if err != nil {
+		return Conversation{}, err
+	}
+	data, err := os.ReadFile(p)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return Conversation{}, core.ErrNotFound
+		}
+		return Conversation{}, err
+	}
+	return parse(id, data)
+}
+
+func (s *Store) write(c Conversation) error {
+	p, err := s.path(c.ID)
+	if err != nil {
+		return err
+	}
+	return atomicWrite(p, render(c))
+}
+
+func atomicWrite(path string, data []byte) (err error) {
+	dir := filepath.Dir(path)
+	tmp, err := os.CreateTemp(dir, ".tmp-*")
+	if err != nil {
+		return err
+	}
+	tmpName := tmp.Name()
+	defer func() {
+		if err != nil {
+			_ = tmp.Close()
+			_ = os.Remove(tmpName)
+		}
+	}()
+	if _, err = tmp.Write(data); err != nil {
+		return err
+	}
+	if err = tmp.Sync(); err != nil {
+		return err
+	}
+	if err = tmp.Close(); err != nil {
+		return err
+	}
+	if err = os.Chmod(tmpName, 0o644); err != nil {
+		return err
+	}
+	if err = os.Rename(tmpName, path); err != nil {
+		return err
+	}
+	if d, derr := os.Open(dir); derr == nil { // best-effort durability of the rename
+		_ = d.Sync()
+		_ = d.Close()
+	}
+	return nil
+}
+
+func render(c Conversation) []byte {
+	var b bytes.Buffer
+	b.WriteString("---\n")
+	fmt.Fprintf(&b, "id: %s\n", c.ID)
+	fmt.Fprintf(&b, "title: %s\n", quote(c.Title))
+	fmt.Fprintf(&b, "created: %s\n", quote(c.Created.UTC().Format(time.RFC3339)))
+	fmt.Fprintf(&b, "updated: %s\n", quote(c.Updated.UTC().Format(time.RFC3339)))
+	b.WriteString("type: conversation\n")
+	fmt.Fprintf(&b, "status: %s\n", c.Status)
+	b.WriteString("---\n\n# Conversation\n")
+	for _, m := range c.Messages {
+		heading := "User"
+		if m.Role == RoleAssistant {
+			heading = "Assistant"
+		}
+		fmt.Fprintf(&b, "\n%srole=%s at=%s -->\n## %s\n\n", markerPrefix, m.Role, m.At.UTC().Format(time.RFC3339), heading)
+		for _, line := range strings.Split(m.Content, "\n") {
+			if escapePattern.MatchString(line) {
+				line = `\` + line
+			}
+			b.WriteString(line)
+			b.WriteByte('\n')
+		}
+	}
+	return b.Bytes()
+}
+
+// quote renders a YAML-compatible double-quoted scalar without HTML escaping.
+func quote(v string) string {
+	var b bytes.Buffer
+	enc := json.NewEncoder(&b)
+	enc.SetEscapeHTML(false)
+	_ = enc.Encode(v)
+	return strings.TrimRight(b.String(), "\n")
+}
+
+func parseHeader(lines []string, id string) (Summary, int, error) {
+	corrupt := func(msg string) (Summary, int, error) {
+		return Summary{}, 0, fmt.Errorf("conversation %s: %s", id, msg)
+	}
+	if len(lines) == 0 || strings.TrimRight(lines[0], "\r") != "---" {
+		return corrupt("missing frontmatter")
+	}
+	var sum Summary
+	var kind string
+	end := -1
+	for i := 1; i < len(lines); i++ {
+		line := strings.TrimRight(lines[i], "\r")
+		if line == "---" {
+			end = i
+			break
+		}
+		key, val, ok := strings.Cut(line, ": ")
+		if !ok {
+			continue
+		}
+		switch key {
+		case "id":
+			sum.ID = val
+		case "title":
+			if err := json.Unmarshal([]byte(val), &sum.Title); err != nil {
+				return corrupt("bad title")
+			}
+		case "created", "updated":
+			var raw string
+			if err := json.Unmarshal([]byte(val), &raw); err != nil {
+				return corrupt("bad " + key)
+			}
+			t, err := time.Parse(time.RFC3339, raw)
+			if err != nil {
+				return corrupt("bad " + key)
+			}
+			if key == "created" {
+				sum.Created = t.UTC()
+			} else {
+				sum.Updated = t.UTC()
+			}
+		case "type":
+			kind = val
+		case "status":
+			sum.Status = val
+		}
+	}
+	if end < 0 {
+		return corrupt("unterminated frontmatter")
+	}
+	if sum.ID != id || kind != "conversation" {
+		return corrupt("frontmatter does not match file")
+	}
+	return sum, end, nil
+}
+
+func readSummary(path, id string) (Summary, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return Summary{}, err
+	}
+	defer f.Close()
+	var lines []string
+	sc := bufio.NewScanner(f)
+	sc.Buffer(make([]byte, 0, 4096), 1<<20)
+	for sc.Scan() {
+		line := sc.Text()
+		lines = append(lines, line)
+		if len(lines) > 1 && strings.TrimRight(line, "\r") == "---" {
+			break
+		}
+	}
+	if err := sc.Err(); err != nil {
+		return Summary{}, err
+	}
+	sum, _, err := parseHeader(lines, id)
+	return sum, err
+}
+
+func parse(id string, data []byte) (Conversation, error) {
+	lines := strings.Split(string(data), "\n")
+	sum, end, err := parseHeader(lines, id)
+	if err != nil {
+		return Conversation{}, err
+	}
+	c := Conversation{Summary: sum, Messages: []Message{}}
+
+	var cur *Message
+	var body []string
+	flush := func() {
+		if cur == nil {
+			return
+		}
+		cur.Content = strings.Trim(strings.Join(body, "\n"), "\r\n")
+		c.Messages = append(c.Messages, *cur)
+		cur, body = nil, nil
+	}
+	i := end + 1
+	for ; i < len(lines); i++ {
+		line := strings.TrimRight(lines[i], "\r")
+		if m := markerPattern.FindStringSubmatch(line); m != nil {
+			flush()
+			at, err := time.Parse(time.RFC3339, m[2])
+			if err != nil {
+				return Conversation{}, fmt.Errorf("conversation %s: bad message time", id)
+			}
+			cur = &Message{Role: m[1], At: at.UTC()}
+			i++ // skip the "## Role" heading that follows the marker
+			continue
+		}
+		if cur == nil {
+			continue
+		}
+		if escapePattern.MatchString(line) {
+			line = line[1:]
+		}
+		body = append(body, line)
+	}
+	flush()
+	return c, nil
+}
+
+func normalizeContent(s string) string {
+	s = strings.ReplaceAll(s, "\r\n", "\n")
+	s = strings.ReplaceAll(s, "\r", "\n")
+	s = strings.TrimLeft(s, "\n")
+	return strings.TrimRight(s, " \t\n")
+}
+
+func cleanTitle(s string) string {
+	s = strings.Join(strings.Fields(s), " ")
+	if utf8.RuneCountInString(s) > MaxTitleRunes {
+		s = string([]rune(s)[:MaxTitleRunes])
+	}
+	return s
+}
+
+func titleFrom(content string) string {
+	for _, line := range strings.Split(content, "\n") {
+		if t := cleanTitle(strings.TrimLeft(line, "# \t")); t != "" {
+			return t
+		}
+	}
+	return ""
+}
+
+// newID returns a ULID: 48 bits of millisecond time followed by 80 random bits,
+// Crockford base32 encoded, so IDs sort by creation time and rarely collide.
+func newID(t time.Time) (string, error) {
+	var raw [16]byte
+	ms := uint64(t.UnixMilli())
+	for i := 5; i >= 0; i-- {
+		raw[i] = byte(ms)
+		ms >>= 8
+	}
+	if _, err := rand.Read(raw[6:]); err != nil {
+		return "", err
+	}
+	n := new(big.Int).SetBytes(raw[:])
+	out := make([]byte, 26)
+	mask := big.NewInt(31)
+	var digit big.Int
+	for i := 25; i >= 0; i-- {
+		digit.And(n, mask)
+		out[i] = crockford[digit.Int64()]
+		n.Rsh(n, 5)
+	}
+	return string(out), nil
+}
