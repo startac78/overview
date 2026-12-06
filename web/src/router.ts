@@ -17,6 +17,11 @@ export const router = createRouter({
       props: true,
     },
     {
+      path: "/workspace",
+      name: "workspace",
+      component: () => import("./views/WorkspaceView.vue"),
+    },
+    {
       path: "/trash",
       name: "trash",
       component: () => import("./views/TrashView.vue"),
@@ -159,6 +164,7 @@ router.beforeEach(async (to) => {
   }
   // Documentation-site mode: everything is public and read-only.
   if (site.render) {
+    if (to.name === "workspace") return { name: "public-home" };
     if (to.name === "home") return { name: "public-home" };
     if (to.name === "note") return { name: "public", params: { path: to.params.path } };
     if (to.name === "settings" || String(to.name ?? "").startsWith("settings-")) {

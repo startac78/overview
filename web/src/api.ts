@@ -355,6 +355,25 @@ export function aiErrorKey(e: unknown): string {
   return "agent.error";
 }
 
+// AI Workspace conversations (persisted as Markdown on the server).
+export interface ConversationSummary {
+  id: string;
+  title: string;
+  created: string;
+  updated: string;
+  status: string;
+}
+
+export interface ConversationMessage {
+  role: "user" | "assistant";
+  content: string;
+  at: string;
+}
+
+export interface Conversation extends ConversationSummary {
+  messages: ConversationMessage[];
+}
+
 export const api = {
   async tree(): Promise<TreeNode[]> {
     const res = await fetch(`${BASE}/tree`);
@@ -648,6 +667,47 @@ export const api = {
       body: JSON.stringify({ mode, ...payload }),
     });
     return (await json<{ reply: string }>(res)).reply;
+  },
+
+  async listConversations(): Promise<ConversationSummary[]> {
+    const res = await fetch(`${BASE}/ai/conversations`);
+    return (await json<{ conversations: ConversationSummary[] }>(res)).conversations;
+  },
+
+  async createConversation(title = ""): Promise<Conversation> {
+    const res = await fetch(`${BASE}/ai/conversations`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ title }),
+    });
+    return json<Conversation>(res);
+  },
+
+  async getConversation(id: string): Promise<Conversation> {
+    const res = await fetch(`${BASE}/ai/conversations/${encodeURIComponent(id)}`);
+    return json<Conversation>(res);
+  },
+
+  async deleteConversation(id: string): Promise<void> {
+    const res = await fetch(`${BASE}/ai/conversations/${encodeURIComponent(id)}`, {
+      method: "DELETE",
+    });
+    if (!res.ok) throw await parseError(res);
+  },
+
+  // Sends a user message and returns the stored conversation with the AI reply.
+  // An empty content retries the reply to a trailing user message. When the AI
+  // request fails the user message is still saved, so reload the conversation.
+  async sendConversationMessage(
+    id: string,
+    content: string,
+  ): Promise<{ conversation: Conversation; reply: string }> {
+    const res = await fetch(`${BASE}/ai/conversations/${encodeURIComponent(id)}/messages`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ content }),
+    });
+    return json<{ conversation: Conversation; reply: string }>(res);
   },
 
   async publicNotes(): Promise<NoteMeta[]> {

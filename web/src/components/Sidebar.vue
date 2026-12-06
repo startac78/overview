@@ -60,6 +60,11 @@ function openNote(path: string) {
   router.push({ name: "note", params: { path } });
 }
 
+function openWorkspace() {
+  emit("close");
+  router.push({ name: "workspace" });
+}
+
 async function createNote(parent: string) {
   const name = await dialogs.ask(t("sidebar.newNoteTitle"), t("sidebar.newNoteDefault"));
   if (!name) return;
@@ -146,6 +151,14 @@ async function moveNode(node: TreeNode, target: string) {
       />
       <div v-if="store.tree.length === 0" class="muted">{{ t("sidebar.empty") }}</div>
     </nav>
+    <button
+      class="workspace-entry"
+      :class="{ active: route.name === 'workspace' }"
+      @click="openWorkspace"
+    >
+      <span aria-hidden="true">✦</span>
+      <span>AI Workspace</span>
+    </button>
     <slot />
     <div class="sidebar-foot">
       <button
