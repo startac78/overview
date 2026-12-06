@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { computed, nextTick, onMounted, ref } from "vue";
-import { api } from "../api";
-import type { Conversation, ConversationSummary } from "../api";
+import { api, ApiError } from "../api";
+import type { AIModel, Conversation, ConversationSummary } from "../api";
 
 const activeTab = ref("chat");
 const tabs = [
@@ -21,6 +21,18 @@ const error = ref("");
 const aiEnabled = ref(true);
 const messagesEl = ref<HTMLElement | null>(null);
 
+const errorCode = ref("");
+const models = ref<AIModel[]>([]);
+const activeModelId = ref("default");
+const showAddModel = ref(false);
+const addBusy = ref(false);
+const addError = ref("");
+const addForm = ref({ name: "", baseUrl: "", model: "", apiKey: "" });
+
+const activeModel = computed(() => models.value.find((m) => m.id === activeModelId.value) ?? null);
+// Fall back to the server AI status if the model list could not be loaded.
+const canChat = computed(() => (models.value.length > 0 ? !!activeModel.value?.available : aiEnabled.value));
+
 const canRetry = computed(() => {
   const msgs = active.value?.messages ?? [];
   return !busy.value && msgs.length > 0 && msgs[msgs.length - 1].role === "user";
@@ -28,6 +40,73 @@ const canRetry = computed(() => {
 
 function errMessage(e: unknown): string {
   return e instanceof Error ? e.message : String(e);
+}
+
+function setError(e: unknown) {
+  error.value = errMessage(e);
+  errorCode.value = e instanceof ApiError ? e.code : "";
+}
+
+function clearError() {
+  error.value = "";
+  errorCode.value = "";
+}
+
+async function loadModels() {
+  try {
+    const res = await api.listAIModels();
+    models.value = res.models;
+    activeModelId.value = res.models.some((m) => m.id === res.active) ? res.active : "default";
+  } catch {
+    models.value = []; // the model list is optional; chat falls back to the server default
+  }
+}
+
+// Choosing a model is remembered on the server for the next visit.
+async function selectModel(id: string) {
+  if (busy.value || id === activeModelId.value) return;
+  const previous = activeModelId.value;
+  activeModelId.value = id;
+  try {
+    await api.setActiveAIModel(id);
+  } catch (e) {
+    activeModelId.value = previous;
+    setError(e);
+  }
+}
+
+async function addModel() {
+  if (addBusy.value) return;
+  addBusy.value = true;
+  addError.value = "";
+  try {
+    const m = await api.addAIModel({
+      name: addForm.value.name,
+      baseUrl: addForm.value.baseUrl,
+      model: addForm.value.model,
+      apiKey: addForm.value.apiKey,
+    });
+    await loadModels();
+    await selectModel(m.id);
+    addForm.value = { name: "", baseUrl: "", model: "", apiKey: "" };
+    showAddModel.value = false;
+  } catch (e) {
+    addError.value = errMessage(e);
+  } finally {
+    addBusy.value = false;
+  }
+}
+
+async function removeModel() {
+  const m = activeModel.value;
+  if (!m || m.builtin || busy.value) return;
+  if (!window.confirm(`Remove model "${m.name}"? Its saved API key is deleted too.`)) return;
+  try {
+    await api.deleteAIModel(m.id);
+    await loadModels();
+  } catch (e) {
+    setError(e);
+  }
 }
 
 function remember(id: string | null) {
@@ -76,19 +155,19 @@ async function scrollToEnd() {
 
 async function select(id: string) {
   if (busy.value || active.value?.id === id) return;
-  error.value = "";
+  clearError();
   try {
     active.value = await api.getConversation(id);
     remember(id);
     await scrollToEnd();
   } catch (e) {
-    error.value = errMessage(e);
+    setError(e);
   }
 }
 
 async function newConversation() {
   if (busy.value) return;
-  error.value = "";
+  clearError();
   try {
     const c = await api.createConversation();
     upsert(c);
@@ -96,14 +175,14 @@ async function newConversation() {
     remember(c.id);
     input.value = "";
   } catch (e) {
-    error.value = errMessage(e);
+    setError(e);
   }
 }
 
 async function removeConversation(c: ConversationSummary) {
   if (busy.value) return;
   if (!window.confirm(`Delete "${c.title}"?`)) return;
-  error.value = "";
+  clearError();
   try {
     await api.deleteConversation(c.id);
     conversations.value = conversations.value.filter((x) => x.id !== c.id);
@@ -114,19 +193,19 @@ async function removeConversation(c: ConversationSummary) {
       if (first) await select(first.id);
     }
   } catch (e) {
-    error.value = errMessage(e);
+    setError(e);
   }
 }
 
 // send posts the typed message. With retry=true it asks the server to produce
 // the reply to a trailing user message that was saved before an AI failure.
 async function send(retry = false) {
-  if (busy.value || !aiEnabled.value) return;
+  if (busy.value || !canChat.value) return;
   const text = retry ? "" : input.value.trim();
   if (!retry && !text) return;
 
   busy.value = true;
-  error.value = "";
+  clearError();
   let before = active.value?.messages.length ?? 0;
   try {
     if (!active.value) {
@@ -142,11 +221,11 @@ async function send(retry = false) {
       input.value = "";
       await scrollToEnd();
     }
-    const res = await api.sendConversationMessage(conv.id, text);
+    const res = await api.sendConversationMessage(conv.id, text, activeModelId.value);
     active.value = res.conversation;
     upsert(res.conversation);
   } catch (e) {
-    error.value = errMessage(e);
+    setError(e);
     // The server saves the user message before calling the AI, so reload to
     // show what was actually stored; restore the draft if it was not.
     const id = active.value?.id;
@@ -180,13 +259,14 @@ onMounted(async () => {
   } catch {
     aiEnabled.value = true; // let the send request report the real problem
   }
+  await loadModels();
   try {
     conversations.value = await api.listConversations();
     const saved = recall();
     const target = conversations.value.find((c) => c.id === saved) ?? conversations.value[0];
     if (target) await select(target.id);
   } catch (e) {
-    error.value = errMessage(e);
+    setError(e);
   }
 });
 </script>
@@ -241,6 +321,48 @@ onMounted(async () => {
       <main class="workspace-main">
         <template v-if="activeTab === 'chat'">
           <div class="wsc-chat">
+            <div class="wsc-modelbar">
+              <label class="wsc-model-label" for="wsc-model">Model</label>
+              <select
+                id="wsc-model"
+                class="wsc-model-select"
+                :value="activeModelId"
+                :disabled="busy || models.length === 0"
+                @change="selectModel(($event.target as HTMLSelectElement).value)"
+              >
+                <option v-for="m in models" :key="m.id" :value="m.id" :disabled="!m.available">
+                  {{ m.name }} · {{ m.model || "not set" }}{{ m.available ? "" : " (not configured)" }}
+                </option>
+              </select>
+              <span v-if="activeModel" class="wsc-model-active">Active: {{ activeModel.model }}</span>
+              <button type="button" class="wsc-link" @click="showAddModel = !showAddModel">
+                {{ showAddModel ? "Cancel" : "+ Add model" }}
+              </button>
+              <button
+                v-if="activeModel && !activeModel.builtin"
+                type="button"
+                class="wsc-link"
+                :disabled="busy"
+                @click="removeModel"
+              >
+                Remove
+              </button>
+            </div>
+            <form v-if="showAddModel" class="wsc-addmodel" autocomplete="off" @submit.prevent="addModel">
+              <input v-model="addForm.name" placeholder="Name (e.g. EXAONE)" maxlength="60" required />
+              <input v-model="addForm.baseUrl" placeholder="Base URL (e.g. https://api.exaone.ai/v1)" required />
+              <input v-model="addForm.model" placeholder="Model (e.g. k-exaone_v2.5)" required />
+              <input
+                v-model="addForm.apiKey"
+                type="password"
+                placeholder="API key (stored on the server, never shown again)"
+                autocomplete="new-password"
+              />
+              <div class="wsc-addmodel-actions">
+                <button type="submit" :disabled="addBusy">{{ addBusy ? "Adding…" : "Add model" }}</button>
+                <span v-if="addError" class="wsc-addmodel-error" role="alert">{{ addError }}</span>
+              </div>
+            </form>
             <div ref="messagesEl" class="wsc-messages">
               <div v-if="!active || active.messages.length === 0" class="workspace-welcome">
                 <div class="workspace-welcome-icon">✦</div>
@@ -256,7 +378,9 @@ onMounted(async () => {
                 class="wsc-msg"
                 :class="m.role"
               >
-                <div class="wsc-role">{{ m.role === "user" ? "You" : "Assistant" }}</div>
+                <div class="wsc-role">
+                  {{ m.role === "user" ? "You" : "Assistant" }}<template v-if="m.model"> · {{ m.model }}</template>
+                </div>
                 <div class="wsc-body">{{ m.content }}</div>
               </div>
               <div v-if="busy" class="wsc-msg assistant">
@@ -265,12 +389,12 @@ onMounted(async () => {
               </div>
             </div>
 
-            <div v-if="error" class="wsc-error" role="alert">
+            <div v-if="error" class="wsc-error" :class="{ limit: errorCode === 'ai_limit' }" role="alert">
               <span>{{ error }}</span>
-              <button v-if="canRetry && aiEnabled" @click="send(true)">Retry</button>
+              <button v-if="canRetry && canChat" @click="send(true)">Retry</button>
             </div>
-            <div v-if="!aiEnabled" class="wsc-hint">
-              AI is not configured. Set it up in Settings to chat.
+            <div v-if="!canChat" class="wsc-hint">
+              The selected model is not available. Choose another model above, or configure AI in Settings.
             </div>
 
             <form class="wsc-composer" @submit.prevent="send()">
@@ -278,10 +402,10 @@ onMounted(async () => {
                 v-model="input"
                 rows="2"
                 placeholder="Start a conversation about your project…"
-                :disabled="busy || !aiEnabled"
+                :disabled="busy || !canChat"
                 @keydown.enter.exact="onEnter"
               ></textarea>
-              <button type="submit" :disabled="busy || !aiEnabled || !input.trim()">Send</button>
+              <button type="submit" :disabled="busy || !canChat || !input.trim()">Send</button>
             </form>
             <div class="wsc-hint">Enter to send · Shift+Enter for a new line · saved as Markdown</div>
           </div>
@@ -501,6 +625,90 @@ onMounted(async () => {
 .wsc-new:disabled {
   opacity: 0.5;
   cursor: not-allowed;
+}
+.wsc-modelbar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  padding: 0 2px 10px;
+  font-size: var(--text-sm);
+}
+.wsc-model-label {
+  color: var(--text-faint);
+  font-size: var(--text-xs);
+}
+.wsc-model-select {
+  max-width: 100%;
+  padding: 5px 8px;
+  border: 1px solid var(--border-strong);
+  border-radius: 8px;
+  background: transparent;
+  color: var(--text);
+  font: inherit;
+}
+.wsc-model-select option {
+  background: var(--bg);
+  color: var(--text);
+}
+.wsc-model-active {
+  color: var(--text-muted);
+  font-size: var(--text-xs);
+}
+.wsc-link {
+  border: 0;
+  background: transparent;
+  color: var(--text-muted);
+  font: inherit;
+  font-size: var(--text-xs);
+  cursor: pointer;
+  padding: 2px 4px;
+}
+.wsc-link:hover:not(:disabled) {
+  color: var(--text);
+  text-decoration: underline;
+}
+.wsc-addmodel {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin: 0 2px 10px;
+  padding: 10px;
+  border: 1px solid var(--border-strong);
+  border-radius: 10px;
+}
+.wsc-addmodel input {
+  padding: 7px 10px;
+  border: 1px solid var(--border-strong);
+  border-radius: 8px;
+  background: transparent;
+  color: var(--text);
+  font: inherit;
+  font-size: var(--text-sm);
+}
+.wsc-addmodel-actions {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+.wsc-addmodel-actions button {
+  padding: 6px 14px;
+  border: 1px solid var(--border-strong);
+  border-radius: 8px;
+  background: var(--accent-soft);
+  color: var(--text);
+  cursor: pointer;
+}
+.wsc-addmodel-actions button:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
+}
+.wsc-addmodel-error {
+  font-size: var(--text-xs);
+  color: var(--text);
+}
+.wsc-error.limit {
+  border-left: 3px solid var(--text-muted);
 }
 .wsc-hint {
   margin-top: 6px;

@@ -368,6 +368,19 @@ export interface ConversationMessage {
   role: "user" | "assistant";
   content: string;
   at: string;
+  // Provider model that wrote an assistant message (absent on older messages).
+  model?: string;
+}
+
+// A model that can answer in the AI Workspace. API keys are never returned.
+export interface AIModel {
+  id: string;
+  name: string;
+  baseUrl: string; // empty for non-administrators
+  model: string;
+  hasKey: boolean;
+  builtin: boolean;
+  available: boolean;
 }
 
 export interface Conversation extends ConversationSummary {
@@ -701,13 +714,48 @@ export const api = {
   async sendConversationMessage(
     id: string,
     content: string,
-  ): Promise<{ conversation: Conversation; reply: string }> {
+    model?: string,
+  ): Promise<{ conversation: Conversation; reply: string; model: string }> {
     const res = await fetch(`${BASE}/ai/conversations/${encodeURIComponent(id)}/messages`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ content }),
+      body: JSON.stringify({ content, model: model ?? "" }),
     });
-    return json<{ conversation: Conversation; reply: string }>(res);
+    return json<{ conversation: Conversation; reply: string; model: string }>(res);
+  },
+
+  async listAIModels(): Promise<{ models: AIModel[]; active: string }> {
+    const res = await fetch(`${BASE}/ai/models`);
+    return json<{ models: AIModel[]; active: string }>(res);
+  },
+
+  async addAIModel(input: {
+    name: string;
+    baseUrl: string;
+    model: string;
+    apiKey: string;
+  }): Promise<AIModel> {
+    const res = await fetch(`${BASE}/ai/models`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(input),
+    });
+    return json<AIModel>(res);
+  },
+
+  async deleteAIModel(id: string): Promise<void> {
+    const res = await fetch(`${BASE}/ai/models/${encodeURIComponent(id)}`, { method: "DELETE" });
+    if (!res.ok) throw await parseError(res);
+  },
+
+  // Remembers the selected model so it is active on the next visit.
+  async setActiveAIModel(id: string): Promise<void> {
+    const res = await fetch(`${BASE}/ai/models/active`, {
+      method: "PUT",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ id }),
+    });
+    if (!res.ok) throw await parseError(res);
   },
 
   async publicNotes(): Promise<NoteMeta[]> {
