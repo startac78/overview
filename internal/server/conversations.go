@@ -98,6 +98,24 @@ func (s *Server) handleConversationDelete(w http.ResponseWriter, r *http.Request
 	w.WriteHeader(http.StatusNoContent)
 }
 
+// historyForModel converts the stored messages to what is sent to a model.
+// A request that failed leaves its user message without an answer, so the next
+// question follows it directly. Chat templates of some models (Gemma is one)
+// expect user and assistant turns to alternate, and providers may answer
+// nothing or fail when they do not. Adjacent messages of the same role are
+// therefore joined into one. The stored conversation is not changed.
+func historyForModel(msgs []conversation.Message) []ai.Message {
+	out := make([]ai.Message, 0, len(msgs))
+	for _, m := range msgs {
+		if n := len(out); n > 0 && out[n-1].Role == m.Role {
+			out[n-1].Content += "\n\n" + m.Content
+			continue
+		}
+		out = append(out, ai.Message{Role: m.Role, Content: m.Content})
+	}
+	return out
+}
+
 // handleConversationMessage appends a user message, asks the configured AI for
 // a reply using the stored history, and appends that reply.
 //
@@ -165,10 +183,7 @@ func (s *Server) handleConversationMessage(w http.ResponseWriter, r *http.Reques
 		return
 	}
 
-	history := make([]ai.Message, 0, len(conv.Messages))
-	for _, m := range conv.Messages {
-		history = append(history, ai.Message{Role: m.Role, Content: m.Content})
-	}
+	history := historyForModel(conv.Messages)
 	reply, modelName, err := s.chatWithModel(ctx, modelID, history)
 	if err != nil {
 		s.logger.Warn("conversation ai request failed", "conversation", id, "model", modelName, "error", err)

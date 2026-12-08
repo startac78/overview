@@ -13,11 +13,17 @@ import (
 
 // fakeLiteLLM stands in for the LiteLLM proxy or NIM endpoint the server is
 // configured with. It lists models, answers chats, and records what it saw.
+type chatMsg struct {
+	Role    string `json:"role"`
+	Content string `json:"content"`
+}
+
 type fakeLiteLLM struct {
 	*httptest.Server
 	mu        sync.Mutex
 	listHits  int
-	chatModel []string // model names received by /chat/completions, in order
+	chatModel []string    // model names received by /chat/completions, in order
+	chatMsgs  [][]chatMsg // messages received by /chat/completions, in order
 	chatAuth  []string
 	listCode  int             // status for /models (0 = 200)
 	limited   map[string]bool // models answered with 429
@@ -46,10 +52,12 @@ func newFakeLiteLLM(t *testing.T, models ...string) *fakeLiteLLM {
 			_ = json.NewEncoder(w).Encode(map[string]any{"object": "list", "data": data})
 		case "/v1/chat/completions":
 			var body struct {
-				Model string `json:"model"`
+				Model    string    `json:"model"`
+				Messages []chatMsg `json:"messages"`
 			}
 			_ = json.NewDecoder(r.Body).Decode(&body)
 			f.chatModel = append(f.chatModel, body.Model)
+			f.chatMsgs = append(f.chatMsgs, body.Messages)
 			f.chatAuth = append(f.chatAuth, r.Header.Get("Authorization"))
 			if f.limited[body.Model] {
 				http.Error(w, `{"error":{"message":"rate limit reached for `+body.Model+`"}}`, http.StatusTooManyRequests)
@@ -262,5 +270,56 @@ func TestExistingModelListStillWorks(t *testing.T) {
 	raw, _ := json.Marshal(body)
 	if strings.Contains(string(raw), "sk-server-key") {
 		t.Fatal("model list leaks the key")
+	}
+}
+
+func TestHistorySentToTheModelAlternatesRoles(t *testing.T) {
+	prov := newFakeLiteLLM(t, "nim-fast", "nim-big")
+	prov.limited["nim-big"] = true
+	fx := newWorkspaceFixture(t, prov.URL+"/v1", "sk-server-key", "nim-fast")
+	conv := fx.newConversation(t)
+	url := fx.URL + "/api/v1/ai/conversations/" + conv + "/messages"
+
+	// Two failed questions leave two user messages without an answer.
+	for _, q := range []string{"first", "second"} {
+		resp, _ := doJSON(t, http.MethodPost, url, map[string]string{"content": q, "model": "default:nim-big"})
+		if resp.StatusCode != http.StatusTooManyRequests {
+			t.Fatalf("expected the limited model to fail, got %d", resp.StatusCode)
+		}
+	}
+	// The next question to a working model follows them directly.
+	resp, body := doJSON(t, http.MethodPost, url, map[string]string{"content": "third", "model": "default:nim-fast"})
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("status %d %v", resp.StatusCode, body)
+	}
+
+	prov.mu.Lock()
+	sent := prov.chatMsgs[len(prov.chatMsgs)-1]
+	prov.mu.Unlock()
+	if len(sent) != 1 || sent[0].Role != "user" || sent[0].Content != "first\n\nsecond\n\nthird" {
+		t.Fatalf("provider received %+v, want one merged user message", sent)
+	}
+
+	// The stored conversation keeps every message as written.
+	_, c := doJSON(t, http.MethodGet, fx.URL+"/api/v1/ai/conversations/"+conv, nil)
+	msgs, _ := c["messages"].([]any)
+	if len(msgs) != 4 { // first, second, third, assistant reply
+		t.Fatalf("stored messages = %d, want 4: %v", len(msgs), msgs)
+	}
+
+	// With an answered turn in between, roles already alternate and nothing is merged.
+	resp, _ = doJSON(t, http.MethodPost, url, map[string]string{"content": "fourth", "model": "default:nim-fast"})
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("status %d", resp.StatusCode)
+	}
+	prov.mu.Lock()
+	sent = prov.chatMsgs[len(prov.chatMsgs)-1]
+	prov.mu.Unlock()
+	roles := ""
+	for _, m := range sent {
+		roles += m.Role[:1]
+	}
+	if roles != "uau" {
+		t.Fatalf("roles sent = %q, want uau (%+v)", roles, sent)
 	}
 }
