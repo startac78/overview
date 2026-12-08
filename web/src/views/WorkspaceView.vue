@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { computed, nextTick, onMounted, ref } from "vue";
 import { api, ApiError } from "../api";
-import type { AIModel, Conversation, ConversationSummary } from "../api";
+import type { AIModel, Conversation, ConversationSummary, DiscoveredModel } from "../api";
 
 const activeTab = ref("chat");
 const tabs = [
@@ -29,9 +29,47 @@ const addBusy = ref(false);
 const addError = ref("");
 const addForm = ref({ name: "", baseUrl: "", model: "", apiKey: "" });
 
+const DISCOVERED_PREFIX = "default:"; // models reported by the server's own provider
+
+const discovered = ref<DiscoveredModel[]>([]);
+const discoverBusy = ref(false);
+const discoverError = ref("");
+
+const builtinModel = computed(() => models.value.find((m) => m.builtin) ?? null);
+const addedModels = computed(() => models.value.filter((m) => !m.builtin));
+
+function isDiscoveredId(id: string): boolean {
+  return id.startsWith(DISCOVERED_PREFIX) && id.length > DISCOVERED_PREFIX.length;
+}
+
+// Added or built-in models only; a discovered model has no entry in models.
 const activeModel = computed(() => models.value.find((m) => m.id === activeModelId.value) ?? null);
+
+// The model name shown as "Active", also for a discovered model.
+const activeModelName = computed(() => {
+  if (isDiscoveredId(activeModelId.value)) return activeModelId.value.slice(DISCOVERED_PREFIX.length);
+  return activeModel.value?.model ?? "";
+});
+
+// Discovered models of the server provider, without the one that is already the
+// built-in default. The selected model stays listed even if the provider's
+// current list lacks it (or could not be loaded), so the select never goes blank.
+const discoveredOptions = computed(() => {
+  const builtinName = builtinModel.value?.model;
+  const list = discovered.value.filter((d) => d.model !== builtinName);
+  const id = activeModelId.value;
+  if (isDiscoveredId(id) && !list.some((d) => d.id === id)) {
+    list.unshift({ id, model: id.slice(DISCOVERED_PREFIX.length) });
+  }
+  return list;
+});
+
+// A discovered model is answered by the server default provider.
+const activeAvailable = computed(() =>
+  isDiscoveredId(activeModelId.value) ? !!builtinModel.value?.available : !!activeModel.value?.available,
+);
 // Fall back to the server AI status if the model list could not be loaded.
-const canChat = computed(() => (models.value.length > 0 ? !!activeModel.value?.available : aiEnabled.value));
+const canChat = computed(() => (models.value.length > 0 ? activeAvailable.value : aiEnabled.value));
 
 const canRetry = computed(() => {
   const msgs = active.value?.messages ?? [];
@@ -56,9 +94,25 @@ async function loadModels() {
   try {
     const res = await api.listAIModels();
     models.value = res.models;
-    activeModelId.value = res.models.some((m) => m.id === res.active) ? res.active : "default";
+    activeModelId.value =
+      res.models.some((m) => m.id === res.active) || isDiscoveredId(res.active) ? res.active : "default";
   } catch {
     models.value = []; // the model list is optional; chat falls back to the server default
+  }
+}
+
+// Asks the server which models its AI provider offers. A failure only shows a
+// note: the default model and chats keep working.
+async function loadDiscovered(refresh: boolean) {
+  if (discoverBusy.value || !builtinModel.value?.available) return;
+  discoverBusy.value = true;
+  discoverError.value = "";
+  try {
+    discovered.value = (await api.discoverAIModels(refresh)).models;
+  } catch (e) {
+    discoverError.value = errMessage(e);
+  } finally {
+    discoverBusy.value = false;
   }
 }
 
@@ -260,6 +314,7 @@ onMounted(async () => {
     aiEnabled.value = true; // let the send request report the real problem
   }
   await loadModels();
+  void loadDiscovered(false); // not awaited: the conversation list must not wait for the provider
   try {
     conversations.value = await api.listConversations();
     const saved = recall();
@@ -330,11 +385,31 @@ onMounted(async () => {
                 :disabled="busy || models.length === 0"
                 @change="selectModel(($event.target as HTMLSelectElement).value)"
               >
-                <option v-for="m in models" :key="m.id" :value="m.id" :disabled="!m.available">
-                  {{ m.name }} · {{ m.model || "not set" }}{{ m.available ? "" : " (not configured)" }}
-                </option>
+                <optgroup label="Server default">
+                  <option v-if="builtinModel" :value="builtinModel.id" :disabled="!builtinModel.available">
+                    {{ builtinModel.name }} · {{ builtinModel.model || "not set" }}{{ builtinModel.available ? "" : " (not configured)" }}
+                  </option>
+                  <option v-for="d in discoveredOptions" :key="d.id" :value="d.id" :disabled="!builtinModel?.available">
+                    {{ d.model }}
+                  </option>
+                </optgroup>
+                <optgroup v-if="addedModels.length" label="Added models">
+                  <option v-for="m in addedModels" :key="m.id" :value="m.id" :disabled="!m.available">
+                    {{ m.name }} · {{ m.model || "not set" }}{{ m.available ? "" : " (not configured)" }}
+                  </option>
+                </optgroup>
               </select>
-              <span v-if="activeModel" class="wsc-model-active">Active: {{ activeModel.model }}</span>
+              <span v-if="activeModelName" class="wsc-model-active">Active: {{ activeModelName }}</span>
+              <button
+                v-if="builtinModel?.available"
+                type="button"
+                class="wsc-link"
+                :disabled="busy || discoverBusy"
+                title="Reload the model list from the server's AI provider"
+                @click="loadDiscovered(true)"
+              >
+                {{ discoverBusy ? "Loading…" : "Refresh models" }}
+              </button>
               <button type="button" class="wsc-link" @click="showAddModel = !showAddModel">
                 {{ showAddModel ? "Cancel" : "+ Add model" }}
               </button>
@@ -347,6 +422,9 @@ onMounted(async () => {
               >
                 Remove
               </button>
+            </div>
+            <div v-if="discoverError" class="wsc-model-note" role="status">
+              Could not load the provider's model list: {{ discoverError }}
             </div>
             <form v-if="showAddModel" class="wsc-addmodel" autocomplete="off" @submit.prevent="addModel">
               <input v-model="addForm.name" placeholder="Name (e.g. EXAONE)" maxlength="60" required />
@@ -651,6 +729,13 @@ onMounted(async () => {
   background: var(--bg);
   color: var(--text);
 }
+.wsc-model-note {
+  margin: 0 0 8px;
+  font-size: 12px;
+  color: var(--text-muted);
+  opacity: 0.8;
+}
+
 .wsc-model-active {
   color: var(--text-muted);
   font-size: var(--text-xs);

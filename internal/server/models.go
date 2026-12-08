@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"net/http"
 	"strings"
+	"time"
 
 	"github.com/Overview-Note/overview/internal/ai"
 	"github.com/Overview-Note/overview/internal/aimodel"
@@ -86,6 +87,58 @@ func (s *Server) handleAIModelList(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{"models": models, "active": active})
 }
 
+type discoveredModel struct {
+	ID    string `json:"id"`
+	Model string `json:"model"`
+}
+
+// handleAIModelDiscover lists the models the server's own AI provider offers
+// (GET {base}/models), so they do not have to be registered one by one. The
+// list is cached on the server; ?refresh=1 asks for a new lookup. A provider
+// failure only affects this call: the default model and chats keep working.
+// The response carries model names only, never the key or the provider's
+// error text (some providers echo parts of the credentials there).
+func (s *Server) handleAIModelDiscover(w http.ResponseWriter, r *http.Request) {
+	if s.opts.AI == nil || !s.opts.AI.Enabled() {
+		writeError(w, http.StatusServiceUnavailable, "AI is not configured")
+		return
+	}
+	list, err := s.opts.AI.ListModels(r.Context(), r.URL.Query().Get("refresh") == "1")
+	if err != nil {
+		s.logger.Warn("model discovery failed", "error", err)
+		writeError(w, http.StatusBadGateway, discoveryFailure(err))
+		return
+	}
+	models := make([]discoveredModel, 0, len(list.Models))
+	for _, name := range list.Models {
+		models = append(models, discoveredModel{ID: aimodel.DiscoveredID(aimodel.DefaultID, name), Model: name})
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"provider":  map[string]string{"id": aimodel.DefaultID, "name": "Server default"},
+		"models":    models,
+		"fetchedAt": list.FetchedAt.UTC().Format(time.RFC3339),
+		"cached":    list.Cached,
+	})
+}
+
+// discoveryFailure describes a failed lookup without repeating anything the
+// provider sent back.
+func discoveryFailure(err error) string {
+	if se, ok := asStatusError(err); ok {
+		switch se.Status {
+		case http.StatusUnauthorized, http.StatusForbidden:
+			return fmt.Sprintf("the provider rejected the server's credentials (%d)", se.Status)
+		case http.StatusNotFound:
+			return "the provider has no model list at {base}/models (404)"
+		}
+		return fmt.Sprintf("the provider answered %d when the model list was requested", se.Status)
+	}
+	if errors.Is(err, context.DeadlineExceeded) {
+		return "the provider did not answer in time"
+	}
+	return "the provider could not be reached or sent an unreadable model list"
+}
+
 func (s *Server) handleAIModelAdd(w http.ResponseWriter, r *http.Request) {
 	if _, ok := s.requireAdmin(w, r); !ok {
 		return
@@ -143,8 +196,9 @@ func (s *Server) handleAIModelActive(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]string{"active": strings.TrimSpace(req.ID)})
 }
 
-// chatWithModel sends history to the default model or to an added model and
-// returns the reply together with the provider model name that answered.
+// chatWithModel sends history to the default model, to a model discovered from
+// the server's provider, or to an added model, and returns the reply together
+// with the provider model name that answered.
 func (s *Server) chatWithModel(ctx context.Context, modelID string, history []ai.Message) (reply, modelName string, err error) {
 	if modelID == aimodel.DefaultID {
 		if s.opts.AI == nil || !s.opts.AI.Enabled() {
@@ -152,6 +206,14 @@ func (s *Server) chatWithModel(ctx context.Context, modelID string, history []ai
 		}
 		reply, err = s.opts.AI.Chat(ctx, history)
 		return reply, s.opts.AI.Model(), err
+	}
+	if _, model, ok := aimodel.ParseDiscovered(modelID); ok && aimodel.IsServerDefault(modelID) {
+		// A model the server's own provider offers: same URL and key, other model name.
+		if s.opts.AI == nil || !s.opts.AI.Enabled() {
+			return "", "", core.Invalidf("AI is not configured")
+		}
+		reply, err = s.opts.AI.ChatModel(ctx, model, history)
+		return reply, model, err
 	}
 	if s.opts.Models == nil {
 		return "", "", core.ErrNotFound

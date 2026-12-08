@@ -6,6 +6,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/Overview-Note/overview/internal/ai"
 	"github.com/Overview-Note/overview/internal/core"
@@ -84,6 +85,30 @@ type AIService struct {
 	agent                AgentSettings
 	toolCallingKnown     bool
 	toolCallingSupported bool
+
+	listMu sync.Mutex // serializes provider model lookups and guards list
+	list   modelCache
+}
+
+// Model discovery limits.
+const (
+	modelListTTL        = 5 * time.Minute  // how long a fetched list is reused
+	modelListMinRefresh = 5 * time.Second  // a forced refresh is ignored when the list is newer
+	modelListTimeout    = 15 * time.Second // upper bound for one provider lookup
+)
+
+// ModelList is the set of models the configured provider offers.
+type ModelList struct {
+	Models    []string
+	FetchedAt time.Time
+	Cached    bool
+}
+
+type modelCache struct {
+	baseURL string
+	apiKey  string
+	fetched time.Time
+	models  []string
 }
 
 // NewAI constructs an AIService. store may be nil to disable runtime overrides.
@@ -159,6 +184,53 @@ func (s *AIService) Model() string {
 func (s *AIService) Config() (baseURL, model string, hasKey bool) {
 	cfg := s.config()
 	return cfg.BaseURL, s.Model(), cfg.APIKey != ""
+}
+
+// ListModels returns the models offered by the configured provider
+// (GET {base}/models). The result is cached for a few minutes and dropped when
+// the base URL or key changes. refresh asks for a new lookup, but a list that
+// is only seconds old is reused so the provider is not hammered. The API key
+// never leaves this service.
+func (s *AIService) ListModels(ctx context.Context, refresh bool) (ModelList, error) {
+	cfg := s.config()
+	if strings.TrimSpace(cfg.BaseURL) == "" {
+		return ModelList{}, core.Invalidf("AI is not configured")
+	}
+
+	s.listMu.Lock()
+	defer s.listMu.Unlock()
+	c := s.list
+	fresh := c.models != nil && c.baseURL == cfg.BaseURL && c.apiKey == cfg.APIKey
+	if fresh {
+		age := time.Since(c.fetched)
+		if age < modelListTTL && (!refresh || age < modelListMinRefresh) {
+			return ModelList{Models: append([]string(nil), c.models...), FetchedAt: c.fetched, Cached: true}, nil
+		}
+	}
+
+	ctx, cancel := context.WithTimeout(ctx, modelListTimeout)
+	defer cancel()
+	models, err := ai.New(cfg.BaseURL, cfg.APIKey, cfg.Model).ListModels(ctx)
+	if err != nil {
+		return ModelList{}, err
+	}
+	now := time.Now()
+	s.list = modelCache{baseURL: cfg.BaseURL, apiKey: cfg.APIKey, fetched: now, models: models}
+	return ModelList{Models: append([]string(nil), models...), FetchedAt: now}, nil
+}
+
+// ChatModel sends the conversation to a specific model of the configured
+// provider, using the server's own base URL and key.
+func (s *AIService) ChatModel(ctx context.Context, model string, messages []ai.Message) (string, error) {
+	if len(messages) == 0 {
+		return "", core.Invalidf("messages are required")
+	}
+	model = strings.TrimSpace(model)
+	if model == "" {
+		return "", core.Invalidf("model is required")
+	}
+	cfg := s.config()
+	return ai.New(cfg.BaseURL, cfg.APIKey, model).Chat(ctx, messages, 0.3)
 }
 
 // SaveConfig persists AI configuration overrides and reloads.

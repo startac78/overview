@@ -383,6 +383,20 @@ export interface AIModel {
   available: boolean;
 }
 
+// A model the server's own AI provider reports (GET {base}/models). Its id is
+// "default:<model>" and can be selected and chatted with like any other model.
+export interface DiscoveredModel {
+  id: string;
+  model: string;
+}
+
+export interface DiscoveredModels {
+  provider: { id: string; name: string };
+  models: DiscoveredModel[];
+  fetchedAt: string;
+  cached: boolean;
+}
+
 export interface Conversation extends ConversationSummary {
   messages: ConversationMessage[];
 }
@@ -727,6 +741,13 @@ export const api = {
   async listAIModels(): Promise<{ models: AIModel[]; active: string }> {
     const res = await fetch(`${BASE}/ai/models`);
     return json<{ models: AIModel[]; active: string }>(res);
+  },
+
+  // Models offered by the server's AI provider. refresh asks the server to
+  // look again instead of using its few-minutes cache.
+  async discoverAIModels(refresh = false): Promise<DiscoveredModels> {
+    const res = await fetch(`${BASE}/ai/models/discover${refresh ? "?refresh=1" : ""}`);
+    return json<DiscoveredModels>(res);
   },
 
   async addAIModel(input: {

@@ -11,8 +11,10 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"sort"
 	"strings"
 	"time"
+	"unicode"
 
 	"github.com/Overview-Note/overview/internal/core"
 )
@@ -121,6 +123,90 @@ func (c *Client) Enabled() bool { return c != nil && c.baseURL != "" }
 
 // Model returns the configured model name.
 func (c *Client) Model() string { return c.model }
+
+const (
+	maxModelListBytes = 4 << 20
+	maxListedModels   = 2000
+	maxModelIDLen     = 200
+)
+
+type modelEntry struct {
+	ID string `json:"id"`
+}
+
+// ListModels asks the provider which models it offers: GET {base}/models.
+// OpenAI, LiteLLM, NVIDIA and most compatible servers answer {"data":[{"id":..}]};
+// a bare array of {"id":..} is accepted too. IDs are returned exactly as the
+// provider spelled them, sorted and without duplicates. Entries that cannot be
+// used as a model name (empty, too long, control characters) are dropped.
+func (c *Client) ListModels(ctx context.Context) ([]string, error) {
+	if !c.Enabled() {
+		return nil, core.Invalidf("AI is not configured")
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, c.baseURL+"/models", nil)
+	if err != nil {
+		return nil, err
+	}
+	req.Header.Set("Accept", "application/json")
+	if c.apiKey != "" {
+		req.Header.Set("Authorization", "Bearer "+c.apiKey)
+	}
+	resp, err := c.http.Do(req)
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+
+	body, err := io.ReadAll(io.LimitReader(resp.Body, maxModelListBytes))
+	if err != nil {
+		return nil, err
+	}
+	if resp.StatusCode >= 300 {
+		return nil, &StatusError{Status: resp.StatusCode, Body: strings.TrimSpace(string(body))}
+	}
+	return parseModelList(body)
+}
+
+func parseModelList(body []byte) ([]string, error) {
+	body = bytes.TrimSpace(body)
+	var entries []modelEntry
+	if len(body) > 0 && body[0] == '[' {
+		if err := json.Unmarshal(body, &entries); err != nil {
+			return nil, fmt.Errorf("invalid model list: %w", err)
+		}
+	} else {
+		var wrapped struct {
+			Data  []modelEntry    `json:"data"`
+			Error json.RawMessage `json:"error"`
+		}
+		if err := json.Unmarshal(body, &wrapped); err != nil {
+			return nil, fmt.Errorf("invalid model list: %w", err)
+		}
+		if len(wrapped.Data) == 0 && len(wrapped.Error) > 0 && string(wrapped.Error) != "null" {
+			return nil, fmt.Errorf("ai provider returned an error instead of a model list")
+		}
+		entries = wrapped.Data
+	}
+
+	seen := make(map[string]struct{}, len(entries))
+	out := make([]string, 0, len(entries))
+	for _, e := range entries {
+		id := strings.TrimSpace(e.ID)
+		if id == "" || len(id) > maxModelIDLen || strings.ContainsFunc(id, unicode.IsControl) {
+			continue
+		}
+		if _, dup := seen[id]; dup {
+			continue
+		}
+		seen[id] = struct{}{}
+		out = append(out, id)
+	}
+	sort.Strings(out)
+	if len(out) > maxListedModels {
+		out = out[:maxListedModels]
+	}
+	return out, nil
+}
 
 type chatRequest struct {
 	Model       string  `json:"model"`

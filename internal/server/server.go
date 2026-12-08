@@ -256,6 +256,7 @@ func (s *Server) routes() {
 
 	// AI Workspace model selection.
 	s.mux.HandleFunc("GET "+base+"/ai/models", s.handleAIModelList)
+	s.mux.HandleFunc("GET "+base+"/ai/models/discover", s.handleAIModelDiscover)
 	s.mux.HandleFunc("POST "+base+"/ai/models", s.handleAIModelAdd)
 	s.mux.HandleFunc("PUT "+base+"/ai/models/active", s.handleAIModelActive)
 	s.mux.HandleFunc("DELETE "+base+"/ai/models/{id}", s.handleAIModelDelete)

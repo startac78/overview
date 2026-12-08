@@ -135,7 +135,7 @@ func (s *Server) handleConversationMessage(w http.ResponseWriter, r *http.Reques
 			return
 		}
 	}
-	if modelID == aimodel.DefaultID && (s.opts.AI == nil || !s.opts.AI.Enabled()) {
+	if aimodel.IsServerDefault(modelID) && (s.opts.AI == nil || !s.opts.AI.Enabled()) {
 		writeError(w, http.StatusServiceUnavailable, "AI is not configured")
 		return
 	}

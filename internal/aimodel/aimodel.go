@@ -16,6 +16,7 @@ import (
 	"net/url"
 	"strings"
 	"sync"
+	"unicode"
 	"unicode/utf8"
 
 	"github.com/Overview-Note/overview/internal/ai"
@@ -34,6 +35,39 @@ const (
 	maxModelLen  = 200
 	maxKeyLen    = 1024
 )
+
+// DiscoveredID builds the ID of a model that a provider reports through
+// GET /models. These models are not stored: the ID alone says which provider to
+// ask and which model name to send. The built-in server provider is
+// DefaultID, so the server's own LiteLLM or NIM models look like "default:nim-fast".
+func DiscoveredID(providerID, model string) string { return providerID + ":" + model }
+
+// ParseDiscovered splits an ID made by DiscoveredID. Only the first colon
+// separates the provider, because model names may contain colons or slashes
+// ("llama3:8b", "meta/llama-3.1-70b-instruct"). ok is false for plain IDs and
+// for model names that could not be sent to a provider.
+func ParseDiscovered(id string) (providerID, model string, ok bool) {
+	i := strings.Index(id, ":")
+	if i <= 0 {
+		return "", "", false
+	}
+	providerID, model = id[:i], id[i+1:]
+	if model == "" || len(model) > maxModelLen || strings.TrimSpace(model) != model ||
+		strings.ContainsFunc(model, unicode.IsControl) {
+		return "", "", false
+	}
+	return providerID, model, true
+}
+
+// IsServerDefault reports whether id is served by the server's own AI
+// configuration: the default model itself or a model discovered from it.
+func IsServerDefault(id string) bool {
+	if id == DefaultID {
+		return true
+	}
+	p, _, ok := ParseDiscovered(id)
+	return ok && p == DefaultID
+}
 
 // Store is the settings storage the registry persists to.
 type Store interface {
@@ -200,8 +234,12 @@ func (r *Registry) Delete(ctx context.Context, id string) error {
 }
 
 // Exists reports whether id names the default model or an added model.
+//
+// A model discovered from the server default ("default:<name>") exists whenever
+// its name is well formed: the provider's current list is not consulted, so a
+// model that was removed upstream is reported by the provider when it is used.
 func (r *Registry) Exists(ctx context.Context, id string) (bool, error) {
-	if id == DefaultID {
+	if IsServerDefault(id) {
 		return true, nil
 	}
 	r.mu.Lock()
@@ -220,7 +258,7 @@ func (r *Registry) Exists(ctx context.Context, id string) (bool, error) {
 
 // Client returns an AI client for an added model.
 func (r *Registry) Client(ctx context.Context, id string) (*ai.Client, Model, error) {
-	if id == DefaultID {
+	if IsServerDefault(id) {
 		return nil, Model{}, core.Invalidf("the default model is served by the server AI configuration")
 	}
 	r.mu.Lock()
