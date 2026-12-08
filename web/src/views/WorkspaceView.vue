@@ -2,6 +2,7 @@
 import { computed, nextTick, onMounted, ref } from "vue";
 import { api, ApiError } from "../api";
 import type { AIModel, Conversation, ConversationSummary, DiscoveredModel } from "../api";
+import { renderChatMarkdown } from "../markdown/chat";
 
 const activeTab = ref("chat");
 const tabs = [
@@ -459,7 +460,9 @@ onMounted(async () => {
                 <div class="wsc-role">
                   {{ m.role === "user" ? "You" : "Assistant" }}<template v-if="m.model"> · {{ m.model }}</template>
                 </div>
-                <div class="wsc-body">{{ m.content }}</div>
+                <!-- Replies are Markdown from a model: rendered and sanitized. Your own messages stay plain text. -->
+                <div v-if="m.role === 'assistant'" class="wsc-body wsc-md" v-html="renderChatMarkdown(m.content)"></div>
+                <div v-else class="wsc-body">{{ m.content }}</div>
               </div>
               <div v-if="busy" class="wsc-msg assistant">
                 <div class="wsc-role">Assistant</div>
@@ -648,6 +651,98 @@ onMounted(async () => {
 }
 .wsc-msg.user .wsc-body {
   background: var(--accent-soft);
+}
+.wsc-body.wsc-md {
+  white-space: normal;
+}
+.wsc-md > :deep(:first-child) {
+  margin-top: 0;
+}
+.wsc-md > :deep(:last-child) {
+  margin-bottom: 0;
+}
+.wsc-md :deep(p),
+.wsc-md :deep(ul),
+.wsc-md :deep(ol),
+.wsc-md :deep(pre),
+.wsc-md :deep(table),
+.wsc-md :deep(blockquote) {
+  margin: 0 0 0.7em;
+}
+.wsc-md :deep(h1),
+.wsc-md :deep(h2),
+.wsc-md :deep(h3),
+.wsc-md :deep(h4),
+.wsc-md :deep(h5),
+.wsc-md :deep(h6) {
+  margin: 0.9em 0 0.4em;
+  line-height: 1.3;
+  font-weight: 600;
+}
+.wsc-md :deep(h1) {
+  font-size: 1.25em;
+}
+.wsc-md :deep(h2) {
+  font-size: 1.15em;
+}
+.wsc-md :deep(h3),
+.wsc-md :deep(h4),
+.wsc-md :deep(h5),
+.wsc-md :deep(h6) {
+  font-size: 1.05em;
+}
+.wsc-md :deep(ul),
+.wsc-md :deep(ol) {
+  padding-left: 1.5em;
+}
+.wsc-md :deep(li > ul),
+.wsc-md :deep(li > ol) {
+  margin: 0.2em 0 0.2em;
+}
+.wsc-md :deep(code) {
+  padding: 0.1em 0.35em;
+  border-radius: 4px;
+  background: color-mix(in srgb, var(--text) 10%, transparent);
+  font-size: 0.92em;
+}
+.wsc-md :deep(pre) {
+  padding: 9px 11px;
+  border: 1px solid var(--border-strong);
+  border-radius: 8px;
+  background: color-mix(in srgb, var(--text) 6%, transparent);
+  overflow-x: auto;
+  white-space: pre;
+}
+.wsc-md :deep(pre code) {
+  padding: 0;
+  background: none;
+  font-size: 0.9em;
+}
+.wsc-md :deep(blockquote) {
+  padding-left: 10px;
+  border-left: 3px solid var(--border-strong);
+  color: var(--text-muted);
+}
+.wsc-md :deep(table) {
+  display: block;
+  max-width: 100%;
+  overflow-x: auto;
+  border-collapse: collapse;
+}
+.wsc-md :deep(th),
+.wsc-md :deep(td) {
+  padding: 4px 9px;
+  border: 1px solid var(--border-strong);
+  text-align: left;
+}
+.wsc-md :deep(hr) {
+  margin: 0.9em 0;
+  border: 0;
+  border-top: 1px solid var(--border-strong);
+}
+.wsc-md :deep(a) {
+  color: var(--accent);
+  text-decoration: underline;
 }
 .wsc-thinking {
   color: var(--text-muted);
