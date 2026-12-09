@@ -1,8 +1,9 @@
 <script setup lang="ts">
-import { computed, nextTick, onMounted, ref } from "vue";
+import { computed, nextTick, onBeforeUnmount, onMounted, ref } from "vue";
 import { api, ApiError } from "../api";
 import type { AIModel, Conversation, ConversationSummary, DiscoveredModel } from "../api";
 import { renderChatMarkdown } from "../markdown/chat";
+import { elapsedSeconds, formatElapsed, isAbort, pendingHint } from "../workspace/pending";
 
 const activeTab = ref("chat");
 const tabs = [
@@ -75,6 +76,47 @@ const canChat = computed(() => (models.value.length > 0 ? activeAvailable.value 
 const canRetry = computed(() => {
   const msgs = active.value?.messages ?? [];
   return !busy.value && msgs.length > 0 && msgs[msgs.length - 1].role === "user";
+});
+
+// While a request is pending: when it started, the clock tick, and the handle
+// that lets the person stop waiting. Date.now() differences keep the count
+// right even if the browser throttles timers in a background tab.
+const startedAt = ref(0);
+const nowMs = ref(0);
+const elapsed = computed(() => (busy.value ? elapsedSeconds(startedAt.value, nowMs.value) : 0));
+const elapsedLabel = computed(() => formatElapsed(elapsed.value));
+const waitHint = computed(() => pendingHint(elapsed.value));
+let tick: ReturnType<typeof setInterval> | undefined;
+let controller: AbortController | undefined;
+let stopped = false;
+let unmounted = false;
+
+function startClock() {
+  stopClock();
+  startedAt.value = Date.now();
+  nowMs.value = startedAt.value;
+  tick = setInterval(() => {
+    nowMs.value = Date.now();
+  }, 1000);
+}
+
+function stopClock() {
+  if (tick !== undefined) clearInterval(tick);
+  tick = undefined;
+}
+
+// stop gives up waiting. The server saved the message before calling the
+// model, so it stays in the conversation and can be retried.
+function stop() {
+  if (!busy.value || !controller) return;
+  stopped = true;
+  controller.abort();
+}
+
+onBeforeUnmount(() => {
+  unmounted = true;
+  stopClock();
+  controller?.abort();
 });
 
 function errMessage(e: unknown): string {
@@ -261,6 +303,10 @@ async function send(retry = false) {
 
   busy.value = true;
   clearError();
+  stopped = false;
+  controller = new AbortController();
+  const signal = controller.signal;
+  startClock();
   let before = active.value?.messages.length ?? 0;
   try {
     if (!active.value) {
@@ -276,11 +322,17 @@ async function send(retry = false) {
       input.value = "";
       await scrollToEnd();
     }
-    const res = await api.sendConversationMessage(conv.id, text, activeModelId.value);
+    const res = await api.sendConversationMessage(conv.id, text, activeModelId.value, signal);
     active.value = res.conversation;
     upsert(res.conversation);
   } catch (e) {
-    setError(e);
+    if (unmounted) return;
+    if (stopped && isAbort(e)) {
+      error.value = "Stopped waiting. Your message is saved. Choose another model if you like, then press Retry.";
+      errorCode.value = "stopped";
+    } else {
+      setError(e);
+    }
     // The server saves the user message before calling the AI, so reload to
     // show what was actually stored; restore the draft if it was not.
     const id = active.value?.id;
@@ -297,8 +349,10 @@ async function send(retry = false) {
       input.value = text;
     }
   } finally {
+    stopClock();
+    controller = undefined;
     busy.value = false;
-    await scrollToEnd();
+    if (!unmounted) await scrollToEnd();
   }
 }
 
@@ -466,7 +520,13 @@ onMounted(async () => {
               </div>
               <div v-if="busy" class="wsc-msg assistant">
                 <div class="wsc-role">Assistant</div>
-                <div class="wsc-body wsc-thinking">Thinking…</div>
+                <div class="wsc-body wsc-thinking" role="status">
+                  <span class="wsc-thinking-line">
+                    <span>Thinking… <span class="wsc-elapsed">{{ elapsedLabel }}</span></span>
+                    <button type="button" class="wsc-stop" @click="stop">Stop</button>
+                  </span>
+                  <span v-if="waitHint" class="wsc-wait-hint">{{ waitHint }}</span>
+                </div>
               </div>
             </div>
 
@@ -746,6 +806,28 @@ onMounted(async () => {
 }
 .wsc-thinking {
   color: var(--text-muted);
+}
+.wsc-thinking-line {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+.wsc-elapsed {
+  font-variant-numeric: tabular-nums;
+}
+.wsc-wait-hint {
+  display: block;
+  margin-top: 4px;
+  font-size: var(--text-sm);
+}
+.wsc-stop {
+  padding: 2px 10px;
+  border: 1px solid var(--border-strong);
+  border-radius: 6px;
+  background: transparent;
+  color: var(--text);
+  font-size: var(--text-sm);
+  cursor: pointer;
 }
 .wsc-error {
   display: flex;

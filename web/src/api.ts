@@ -729,11 +729,13 @@ export const api = {
     id: string,
     content: string,
     model?: string,
+    signal?: AbortSignal,
   ): Promise<{ conversation: Conversation; reply: string; model: string }> {
     const res = await fetch(`${BASE}/ai/conversations/${encodeURIComponent(id)}/messages`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ content, model: model ?? "" }),
+      signal,
     });
     return json<{ conversation: Conversation; reply: string; model: string }>(res);
   },
