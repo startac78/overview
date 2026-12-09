@@ -372,6 +372,8 @@ export interface ConversationMessage {
   model?: string;
   // Overview documents (paths) the user attached to this message.
   refs?: string[];
+  // Text files uploaded with this message.
+  files?: { id: string; name: string }[];
 }
 
 // A model that can answer in the AI Workspace. API keys are never returned.
@@ -734,11 +736,17 @@ export const api = {
     model?: string,
     signal?: AbortSignal,
     refs?: string[],
+    files?: { name: string; content: string }[],
   ): Promise<{ conversation: Conversation; reply: string; model: string }> {
     const res = await fetch(`${BASE}/ai/conversations/${encodeURIComponent(id)}/messages`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ content, model: model ?? "", ...(refs?.length ? { refs } : {}) }),
+      body: JSON.stringify({
+        content,
+        model: model ?? "",
+        ...(refs?.length ? { refs } : {}),
+        ...(files?.length ? { files } : {}),
+      }),
       signal,
     });
     return json<{ conversation: Conversation; reply: string; model: string }>(res);

@@ -70,6 +70,16 @@ describe("filterDocs", () => {
     expect(filterDocs(all, "zzz")).toEqual([]);
   });
 
+  it("an unlimited search returns every match", () => {
+    const many: DocOption[] = Array.from({ length: 120 }, (_, i) => ({
+      path: `n${i}.md`,
+      title: `Note ${i}`,
+    }));
+    expect(filterDocs(many, "", [], Infinity).length).toBe(120);
+    expect(filterDocs(many, "note 11", [], Infinity).length).toBe(11); // "Note 11", "Note 110".."Note 119"
+    expect(filterDocs(many, "").length).toBe(8); // the default is still a short list
+  });
+
   it("leaves out chosen documents and honours the limit", () => {
     expect(filterDocs(all, "", ["notes/배포 가이드.md"], 2).map((d) => d.path)).toEqual([
       "arch/설계.md",

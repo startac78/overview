@@ -30,6 +30,8 @@
 //
 // A user message that references Overview documents carries them in the marker
 // as refs=<percent-encoded path>,<...>; the document contents are not copied.
+// Uploaded text files are saved under <id>.files/ and listed as
+// files=<percent-encoded file id>,<...>.
 //
 // Messages are delimited only by the HTML comment marker, so message bodies may
 // contain headings, "---" or code fences freely. A body line that itself starts
@@ -78,6 +80,12 @@ const (
 	MaxRefsPerMessage = 5
 	MaxRefPathBytes   = 500
 
+	// A user message may also carry up to MaxFilesPerMessage uploaded text
+	// files. They are saved next to the conversation (see files.go), never
+	// inside its Markdown file.
+	MaxFilesPerMessage = 3
+	MaxFileBytes       = 200 << 10
+
 	trashDirName = ".trash"
 	markerPrefix = "<!-- overview:message "
 )
@@ -102,6 +110,8 @@ type Message struct {
 	// Refs are the paths of Overview documents the user attached to this
 	// message. Empty for assistant messages and for messages without any.
 	Refs []string `json:"refs,omitempty"`
+	// Files are the text files uploaded with this message.
+	Files []FileRef `json:"files,omitempty"`
 }
 
 // Conversation is a Summary together with its messages.
@@ -113,7 +123,7 @@ type Conversation struct {
 var (
 	idPattern     = regexp.MustCompile(`^[0-9A-HJKMNP-TV-Z]{26}$`)
 	escapePattern = regexp.MustCompile(`^\\*` + regexp.QuoteMeta(strings.TrimSpace(markerPrefix)))
-	markerPattern = regexp.MustCompile(`^<!-- overview:message role=(user|assistant) at=(\S+)(?: model=(\S+))?(?: refs=(\S+))? -->$`)
+	markerPattern = regexp.MustCompile(`^<!-- overview:message role=(user|assistant) at=(\S+)(?: model=(\S+))?(?: refs=(\S+))?(?: files=(\S+))? -->$`)
 	modelUnsafe   = regexp.MustCompile(`[^A-Za-z0-9._:/@+\-]`)
 )
 
@@ -128,6 +138,8 @@ type Store struct {
 	dir string
 	mu  sync.RWMutex
 	now func() time.Time
+
+	writeErr error // tests set it to make saving a conversation fail
 }
 
 // New returns a Store rooted at dir. Call EnsureDir to create the directory.
@@ -219,7 +231,7 @@ func (s *Store) Append(id, role, content string) (Conversation, error) {
 // AppendWithModel is Append that also records the model that produced an
 // assistant message. The model name is reduced to marker-safe characters.
 func (s *Store) AppendWithModel(id, role, content, model string) (Conversation, error) {
-	return s.appendMessage(id, role, content, model, nil)
+	return s.appendMessage(id, role, content, model, nil, nil)
 }
 
 // AppendUser adds a user message that references Overview documents by path.
@@ -227,11 +239,21 @@ func (s *Store) AppendWithModel(id, role, content, model string) (Conversation, 
 // MaxRefsPerMessage, or a path that is too long or has control characters, is
 // rejected. Whether the documents exist is the caller's business.
 func (s *Store) AppendUser(id, content string, refs []string) (Conversation, error) {
-	clean, err := CleanRefs(refs)
+	return s.AppendUserWith(id, content, refs, nil)
+}
+
+// AppendUserWith is AppendUser that also saves uploaded text files with the
+// message. See CleanFiles for what is accepted.
+func (s *Store) AppendUserWith(id, content string, refs []string, files []NewFile) (Conversation, error) {
+	cleanRefs, err := CleanRefs(refs)
 	if err != nil {
 		return Conversation{}, err
 	}
-	return s.appendMessage(id, RoleUser, content, "", clean)
+	cleanFiles, err := CleanFiles(files)
+	if err != nil {
+		return Conversation{}, err
+	}
+	return s.appendMessage(id, RoleUser, content, "", cleanRefs, cleanFiles)
 }
 
 // CleanRefs trims, de-duplicates and validates document reference paths. Only
@@ -264,7 +286,7 @@ func CleanRefs(refs []string) ([]string, error) {
 	return out, nil
 }
 
-func (s *Store) appendMessage(id, role, content, model string, refs []string) (Conversation, error) {
+func (s *Store) appendMessage(id, role, content, model string, refs []string, files []NewFile) (Conversation, error) {
 	if role != RoleUser && role != RoleAssistant {
 		return Conversation{}, core.Invalidf("role must be %q or %q", RoleUser, RoleAssistant)
 	}
@@ -292,11 +314,16 @@ func (s *Store) appendMessage(id, role, content, model string, refs []string) (C
 		model = ""
 	}
 	if role != RoleUser {
-		refs = nil
+		refs, files = nil, nil
 	}
-	c.Messages = append(c.Messages, Message{Role: role, Content: content, At: now, Model: cleanModel(model), Refs: refs})
+	saved, err := s.saveFiles(c, files)
+	if err != nil {
+		return Conversation{}, err
+	}
+	c.Messages = append(c.Messages, Message{Role: role, Content: content, At: now, Model: cleanModel(model), Refs: refs, Files: saved})
 	c.Updated = now
 	if err := s.write(c); err != nil {
+		s.removeFiles(id, saved) // do not leave uploads of a message that was not stored
 		return Conversation{}, err
 	}
 	return c, nil
@@ -325,7 +352,11 @@ func (s *Store) Delete(id string) error {
 	if _, err := os.Stat(dst); err == nil {
 		dst = filepath.Join(trash, fmt.Sprintf("%s.%d.md", id, s.now().UnixNano()))
 	}
-	return os.Rename(src, dst)
+	if err := os.Rename(src, dst); err != nil {
+		return err
+	}
+	s.trashFiles(id, trash) // best effort: the conversation itself is already gone
+	return nil
 }
 
 // --- internals -------------------------------------------------------------
@@ -353,6 +384,9 @@ func (s *Store) read(id string) (Conversation, error) {
 }
 
 func (s *Store) write(c Conversation) error {
+	if s.writeErr != nil {
+		return s.writeErr
+	}
 	p, err := s.path(c.ID)
 	if err != nil {
 		return err
@@ -422,7 +456,15 @@ func render(c Conversation) []byte {
 			}
 			refsAttr = " refs=" + strings.Join(esc, ",")
 		}
-		fmt.Fprintf(&b, "\n%srole=%s at=%s%s%s -->\n## %s\n\n", markerPrefix, m.Role, m.At.UTC().Format(time.RFC3339), modelAttr, refsAttr, heading)
+		filesAttr := ""
+		if len(m.Files) > 0 {
+			esc := make([]string, len(m.Files))
+			for i, f := range m.Files {
+				esc[i] = url.PathEscape(f.ID)
+			}
+			filesAttr = " files=" + strings.Join(esc, ",")
+		}
+		fmt.Fprintf(&b, "\n%srole=%s at=%s%s%s%s -->\n## %s\n\n", markerPrefix, m.Role, m.At.UTC().Format(time.RFC3339), modelAttr, refsAttr, filesAttr, heading)
 		for _, line := range strings.Split(m.Content, "\n") {
 			if escapePattern.MatchString(line) {
 				line = `\` + line
@@ -549,7 +591,7 @@ func parse(id string, data []byte) (Conversation, error) {
 			if err != nil {
 				return Conversation{}, fmt.Errorf("conversation %s: bad message time", id)
 			}
-			cur = &Message{Role: m[1], At: at.UTC(), Model: m[3], Refs: parseRefs(m[4])}
+			cur = &Message{Role: m[1], At: at.UTC(), Model: m[3], Refs: parseRefs(m[4]), Files: parseFiles(m[5])}
 			i++ // skip the "## Role" heading that follows the marker
 			continue
 		}

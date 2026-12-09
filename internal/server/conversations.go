@@ -35,6 +35,10 @@ type conversationMessageRequest struct {
 	// stored with the message and their contents are given to the model. Ignored
 	// when Content is empty (a retry uses the references already stored).
 	Refs []string `json:"refs"`
+	// Files are text files uploaded with this message. They are saved with the
+	// conversation and given to the model for this and later messages. Ignored
+	// when Content is empty, like Refs.
+	Files []conversation.NewFile `json:"files"`
 }
 
 func (s *Server) conversationStore(w http.ResponseWriter) (*conversation.Store, bool) {
@@ -198,14 +202,20 @@ func (s *Server) handleConversationMessage(w http.ResponseWriter, r *http.Reques
 				return
 			}
 		}
-		conv, err = store.AppendUser(id, req.Content, refs)
+		files, ferr := conversation.CleanFiles(req.Files)
+		if ferr != nil {
+			s.writeDomainError(w, ferr)
+			return
+		}
+		conv, err = store.AppendUserWith(id, req.Content, refs, files)
 	}
 	if err != nil {
 		s.writeDomainError(w, err)
 		return
 	}
 
-	history := withContext(historyForModel(conv.Messages), buildContext(ctx, s.svc, contextPaths(conv.Messages)))
+	readFile := func(fileID string) (string, error) { return store.ReadFile(id, fileID) }
+	history := withContext(historyForModel(conv.Messages), buildContext(ctx, s.svc, readFile, contextItems(conv.Messages)))
 	reply, modelName, err := s.chatWithModel(ctx, modelID, history)
 	if err != nil {
 		s.logger.Warn("conversation ai request failed", "conversation", id, "model", modelName, "error", err)

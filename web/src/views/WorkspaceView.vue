@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, nextTick, onBeforeUnmount, onMounted, ref } from "vue";
+import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from "vue";
 import { api, ApiError } from "../api";
 import type { AIModel, Conversation, ConversationSummary, DiscoveredModel } from "../api";
 import { renderChatMarkdown } from "../markdown/chat";
@@ -13,6 +13,8 @@ import {
   removeMention,
 } from "../workspace/docpicker";
 import type { DocOption, Mention } from "../workspace/docpicker";
+import { MAX_FILES, addFiles, filesOf, formatBytes } from "../workspace/attach";
+import type { Attachment } from "../workspace/attach";
 
 const activeTab = ref("chat");
 const tabs = [
@@ -87,6 +89,72 @@ const canRetry = computed(() => {
   return !busy.value && msgs.length > 0 && msgs[msgs.length - 1].role === "user";
 });
 
+// Text files attached to the message being written: chosen with the button,
+// dropped on the input, or pasted. They are read here and sent as text.
+const FILE_ACCEPT =
+  ".md,.markdown,.txt,.csv,.tsv,.json,.yaml,.yml,.toml,.ini,.conf,.log,.xml,.html,.css,.sql,.sh,.go,.py,.js,.ts,.java,.c,.h,.cpp,.rs,text/*";
+const files = ref<Attachment[]>([]);
+const attachError = ref("");
+const dragging = ref(false);
+const fileInput = ref<HTMLInputElement | null>(null);
+const filesFull = computed(() => files.value.length >= MAX_FILES);
+
+async function attachFiles(chosen: File[]) {
+  if (chosen.length === 0) return;
+  const r = await addFiles(files.value, chosen);
+  files.value = r.files;
+  attachError.value = r.errors.join(" ");
+}
+
+function pickFiles() {
+  fileInput.value?.click();
+}
+
+async function onPickFiles(e: Event) {
+  const el = e.target as HTMLInputElement;
+  await attachFiles(Array.from(el.files ?? []));
+  el.value = ""; // choosing the same file again must fire a change
+}
+
+function carriesFiles(e: DragEvent): boolean {
+  return Array.from(e.dataTransfer?.types ?? []).includes("Files");
+}
+
+function onDragOver(e: DragEvent) {
+  if (busy.value || !canChat.value || !carriesFiles(e)) return; // dragged text keeps its default
+  e.preventDefault();
+  dragging.value = true;
+  if (e.dataTransfer) e.dataTransfer.dropEffect = "copy";
+}
+
+async function onDrop(e: DragEvent) {
+  dragging.value = false;
+  if (busy.value || !canChat.value || !carriesFiles(e)) return;
+  e.preventDefault();
+  await attachFiles(filesOf(e.dataTransfer));
+}
+
+async function onPaste(e: ClipboardEvent) {
+  const pasted = filesOf(e.clipboardData);
+  if (pasted.length === 0) return; // plain text pastes as usual
+  e.preventDefault();
+  await attachFiles(pasted);
+}
+
+function removeFile(i: number) {
+  files.value = files.value.filter((_, k) => k !== i);
+  attachError.value = "";
+}
+
+// The input grows with what is typed, up to a limit, then scrolls.
+function resizeInput() {
+  const el = textareaEl.value;
+  if (!el) return;
+  el.style.height = "auto";
+  if (el.scrollHeight > 0) el.style.height = Math.min(el.scrollHeight, 260) + "px";
+}
+watch(input, () => void nextTick(resizeInput));
+
 // Overview documents attached to the message being written. Typing "@" opens
 // a list of documents; the chosen ones are shown as chips and sent with the
 // message so the model can read them.
@@ -97,15 +165,21 @@ let docsLoadedAt = 0;
 const refs = ref<DocOption[]>([]);
 const mention = ref<Mention | null>(null);
 const pickIndex = ref(0);
-const pickerItems = computed(() =>
+// How many matches the list shows at once. A long list scrolls; past this the
+// footer says how many more there are, so a short list is never mistaken for
+// the whole vault.
+const PICKER_SHOW = 50;
+const pickerMatches = computed(() =>
   mention.value
     ? filterDocs(
         allDocs.value,
         mention.value.query,
         refs.value.map((r) => r.path),
+        Infinity,
       )
     : [],
 );
+const pickerItems = computed(() => pickerMatches.value.slice(0, PICKER_SHOW));
 const refsFull = computed(() => refs.value.length >= MAX_REFS);
 
 async function loadDocs() {
@@ -422,10 +496,12 @@ async function send(retry = false) {
   const text = retry ? "" : input.value.trim();
   if (!retry && !text) return;
   const sentRefs = retry ? [] : refs.value.slice();
-  // The draft (text and chosen documents) is put back if nothing was stored.
+  const sentFiles = retry ? [] : files.value.slice();
+  // The draft (text, documents and files) is put back if nothing was stored.
   const restoreDraft = () => {
     input.value = text;
     refs.value = sentRefs;
+    files.value = sentFiles;
   };
 
   busy.value = true;
@@ -450,9 +526,12 @@ async function send(retry = false) {
         content: text,
         at: new Date().toISOString(),
         ...(sentRefs.length ? { refs: sentRefs.map((r) => r.path) } : {}),
+        ...(sentFiles.length ? { files: sentFiles.map((f, i) => ({ id: String(i), name: f.name })) } : {}),
       });
       input.value = "";
       refs.value = [];
+      files.value = [];
+      attachError.value = "";
       mention.value = null;
       await scrollToEnd();
     }
@@ -462,6 +541,7 @@ async function send(retry = false) {
       activeModelId.value,
       signal,
       sentRefs.map((r) => r.path),
+      sentFiles.map((f) => ({ name: f.name, content: f.content })),
     );
     active.value = res.conversation;
     upsert(res.conversation);
@@ -497,6 +577,7 @@ async function send(retry = false) {
 }
 
 onMounted(async () => {
+  void nextTick(resizeInput);
   try {
     aiEnabled.value = (await api.aiStatus()).enabled;
   } catch {
@@ -651,7 +732,8 @@ onMounted(async () => {
                 <!-- Replies are Markdown from a model: rendered and sanitized. Your own messages stay plain text. -->
                 <div v-if="m.role === 'assistant'" class="wsc-body wsc-md" v-html="renderChatMarkdown(m.content)"></div>
                 <div v-else class="wsc-body">{{ m.content }}</div>
-                <div v-if="m.role === 'user' && m.refs?.length" class="wsc-refs">
+                <div v-if="m.role === 'user' && (m.refs?.length || m.files?.length)" class="wsc-refs">
+                  <span v-for="f in m.files" :key="f.id" class="wsc-ref file" :title="f.name">{{ f.name }}</span>
                   <span v-for="p in m.refs" :key="p" class="wsc-ref" :title="p">{{ docLabel(p) }}</span>
                 </div>
               </div>
@@ -693,20 +775,40 @@ onMounted(async () => {
                 </button>
                 <div v-if="docsError" class="wsc-pick-empty">Could not load documents: {{ docsError }}</div>
                 <div v-else-if="pickerItems.length === 0" class="wsc-pick-empty">No matching documents</div>
+                <div v-else-if="pickerMatches.length > pickerItems.length" class="wsc-pick-empty wsc-pick-more">
+                  Showing {{ pickerItems.length }} of {{ pickerMatches.length }} documents. Keep typing to narrow the list.
+                </div>
               </div>
-              <div v-if="refs.length" class="wsc-chips">
-                <span v-for="r in refs" :key="r.path" class="wsc-chip" :title="r.path">
-                  {{ docLabel(r.path, r.title) }}
-                  <button type="button" :aria-label="'Remove ' + r.title" @click="removeRef(r.path)">×</button>
-                </span>
-                <span v-if="refsFull" class="wsc-chip-note">Up to {{ MAX_REFS }} documents per message</span>
-              </div>
-              <form class="wsc-composer" @submit.prevent="send()">
+              <form
+                class="wsc-composer"
+                :class="{ dragging }"
+                @submit.prevent="send()"
+                @dragover="onDragOver"
+                @dragleave="dragging = false"
+                @drop="onDrop"
+              >
+                <div v-if="refs.length || files.length" class="wsc-chips">
+                  <span v-for="r in refs" :key="r.path" class="wsc-chip" :title="r.path">
+                    {{ docLabel(r.path, r.title) }}
+                    <button type="button" :aria-label="'Remove ' + r.title" @click="removeRef(r.path)">×</button>
+                  </span>
+                  <span
+                    v-for="(f, i) in files"
+                    :key="f.name + i"
+                    class="wsc-chip file"
+                    :title="f.name + ' · ' + formatBytes(f.size)"
+                  >
+                    {{ f.name }} <small>{{ formatBytes(f.size) }}</small>
+                    <button type="button" :aria-label="'Remove ' + f.name" @click="removeFile(i)">×</button>
+                  </span>
+                  <span v-if="refsFull" class="wsc-chip-note">Up to {{ MAX_REFS }} documents per message</span>
+                  <span v-if="filesFull" class="wsc-chip-note">Up to {{ MAX_FILES }} files per message</span>
+                </div>
                 <textarea
                   ref="textareaEl"
                   v-model="input"
-                  rows="2"
-                  placeholder="Start a conversation about your project…  (type @ to attach a document)"
+                  rows="3"
+                  placeholder="Ask about your project…  Type @ for a document, or drop a file here."
                   :disabled="busy || !canChat"
                   @keydown="onKeydown"
                   @input="updateMention"
@@ -714,21 +816,40 @@ onMounted(async () => {
                   @keyup.left="updateMention"
                   @keyup.right="updateMention"
                   @blur="closePicker"
+                  @paste="onPaste"
                 ></textarea>
-                <button
-                  type="button"
-                  class="wsc-attach"
-                  title="Attach an Overview document"
-                  :disabled="busy || !canChat || refsFull"
-                  @click="startMention"
-                >
-                  @
-                </button>
-                <button type="submit" :disabled="busy || !canChat || !input.trim()">Send</button>
+                <div class="wsc-toolbar">
+                  <button
+                    type="button"
+                    class="wsc-tool wsc-attach"
+                    title="Attach an Overview document"
+                    :disabled="busy || !canChat || refsFull"
+                    @click="startMention"
+                  >
+                    @ Document
+                  </button>
+                  <button
+                    type="button"
+                    class="wsc-tool wsc-filebtn"
+                    title="Attach a text file"
+                    :disabled="busy || !canChat || filesFull"
+                    @click="pickFiles"
+                  >
+                    Attach file
+                  </button>
+                  <input ref="fileInput" type="file" multiple hidden :accept="FILE_ACCEPT" @change="onPickFiles" />
+                  <span class="wsc-spacer"></span>
+                  <button type="submit" class="wsc-send" :disabled="busy || !canChat || !input.trim()">Send</button>
+                </div>
+                <div v-if="dragging" class="wsc-toolnote">Drop to attach</div>
+                <div v-else-if="attachError" class="wsc-toolnote error" role="alert">{{ attachError }}</div>
+                <div v-else-if="files.length && !input.trim()" class="wsc-toolnote">
+                  Write a message to send with the files.
+                </div>
               </form>
             </div>
             <div class="wsc-hint">
-              Enter to send · Shift+Enter for a new line · @ to attach a document · saved as Markdown
+              Enter to send · Shift+Enter for a new line · @ for a document · drop or paste a text file
             </div>
           </div>
         </template>
@@ -1032,27 +1153,73 @@ onMounted(async () => {
 }
 .wsc-composer {
   display: flex;
-  gap: 8px;
-  align-items: flex-end;
+  flex-direction: column;
+  gap: 4px;
   margin-top: 6px;
+  padding: 8px 10px;
+  border: 1px solid var(--border-strong);
+  border-radius: 12px;
+}
+.wsc-composer:focus-within {
+  border-color: var(--accent);
+}
+.wsc-composer.dragging {
+  border-style: dashed;
+  border-color: var(--accent);
+  background: var(--accent-soft);
 }
 .wsc-composer textarea {
-  flex: 1;
-  resize: vertical;
-  min-height: 44px;
-  max-height: 240px;
-  padding: 9px 12px;
-  border: 1px solid var(--border-strong);
-  border-radius: 10px;
+  resize: none;
+  min-height: 64px;
+  max-height: 260px;
+  padding: 4px 2px;
+  border: 0;
+  outline: 0;
   background: transparent;
   color: var(--text);
   font: inherit;
   font-size: var(--text-sm);
+  line-height: 1.55;
 }
-.wsc-composer button {
-  padding: 9px 16px;
+.wsc-composer textarea:focus,
+.wsc-composer textarea:focus-visible {
+  border: 0;
+  outline: 0;
+  box-shadow: none; /* the card shows the focus */
+}
+.wsc-toolbar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
+.wsc-spacer {
+  flex: 1;
+}
+.wsc-toolnote {
+  font-size: var(--text-xs);
+  color: var(--text-faint);
+}
+.wsc-toolnote.error {
+  color: var(--text);
+}
+.wsc-composer .wsc-tool {
+  padding: 4px 10px;
   border: 1px solid var(--border-strong);
-  border-radius: 10px;
+  border-radius: 8px;
+  background: transparent;
+  color: var(--text-muted);
+  font-size: var(--text-sm);
+  cursor: pointer;
+}
+.wsc-composer .wsc-tool:hover:not(:disabled) {
+  background: var(--bg-hover);
+  color: var(--text);
+}
+.wsc-composer .wsc-send {
+  padding: 6px 18px;
+  border: 1px solid var(--border-strong);
+  border-radius: 8px;
   background: var(--accent-soft);
   color: var(--text);
   cursor: pointer;
@@ -1204,7 +1371,13 @@ onMounted(async () => {
   flex-wrap: wrap;
   align-items: center;
   gap: 6px;
-  margin-top: 6px;
+}
+.wsc-chip.file,
+.wsc-ref.file {
+  border-style: dashed;
+}
+.wsc-chip small {
+  color: var(--text-faint);
 }
 .wsc-chip,
 .wsc-ref {
@@ -1240,9 +1413,6 @@ onMounted(async () => {
   flex-wrap: wrap;
   justify-content: flex-end;
   gap: 6px;
-}
-.wsc-composer .wsc-attach {
-  padding: 9px 12px;
 }
 .wsc-hint {
   margin-top: 6px;
