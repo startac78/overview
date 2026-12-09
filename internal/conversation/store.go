@@ -28,6 +28,9 @@
 //
 //	reply text
 //
+// A user message that references Overview documents carries them in the marker
+// as refs=<percent-encoded path>,<...>; the document contents are not copied.
+//
 // Messages are delimited only by the HTML comment marker, so message bodies may
 // contain headings, "---" or code fences freely. A body line that itself starts
 // with the marker is escaped with a leading backslash on write and unescaped on
@@ -42,13 +45,16 @@ import (
 	"errors"
 	"fmt"
 	"math/big"
+	"net/url"
 	"os"
+	"path"
 	"path/filepath"
 	"regexp"
 	"sort"
 	"strings"
 	"sync"
 	"time"
+	"unicode"
 	"unicode/utf8"
 
 	"github.com/Overview-Note/overview/internal/core"
@@ -65,6 +71,12 @@ const (
 
 	MaxTitleRunes   = 120
 	MaxMessageBytes = 256 << 10
+
+	// A user message may reference up to MaxRefsPerMessage Overview documents
+	// by path. The paths are stored in the message marker; the documents'
+	// contents are never copied into the conversation file.
+	MaxRefsPerMessage = 5
+	MaxRefPathBytes   = 500
 
 	trashDirName = ".trash"
 	markerPrefix = "<!-- overview:message "
@@ -87,6 +99,9 @@ type Message struct {
 	// Model is the provider model that produced an assistant message. It is
 	// empty for user messages and for messages saved before it was recorded.
 	Model string `json:"model,omitempty"`
+	// Refs are the paths of Overview documents the user attached to this
+	// message. Empty for assistant messages and for messages without any.
+	Refs []string `json:"refs,omitempty"`
 }
 
 // Conversation is a Summary together with its messages.
@@ -98,7 +113,7 @@ type Conversation struct {
 var (
 	idPattern     = regexp.MustCompile(`^[0-9A-HJKMNP-TV-Z]{26}$`)
 	escapePattern = regexp.MustCompile(`^\\*` + regexp.QuoteMeta(strings.TrimSpace(markerPrefix)))
-	markerPattern = regexp.MustCompile(`^<!-- overview:message role=(user|assistant) at=(\S+)(?: model=(\S+))? -->$`)
+	markerPattern = regexp.MustCompile(`^<!-- overview:message role=(user|assistant) at=(\S+)(?: model=(\S+))?(?: refs=(\S+))? -->$`)
 	modelUnsafe   = regexp.MustCompile(`[^A-Za-z0-9._:/@+\-]`)
 )
 
@@ -204,6 +219,52 @@ func (s *Store) Append(id, role, content string) (Conversation, error) {
 // AppendWithModel is Append that also records the model that produced an
 // assistant message. The model name is reduced to marker-safe characters.
 func (s *Store) AppendWithModel(id, role, content, model string) (Conversation, error) {
+	return s.appendMessage(id, role, content, model, nil)
+}
+
+// AppendUser adds a user message that references Overview documents by path.
+// The paths are cleaned (blank and duplicate entries dropped); more than
+// MaxRefsPerMessage, or a path that is too long or has control characters, is
+// rejected. Whether the documents exist is the caller's business.
+func (s *Store) AppendUser(id, content string, refs []string) (Conversation, error) {
+	clean, err := CleanRefs(refs)
+	if err != nil {
+		return Conversation{}, err
+	}
+	return s.appendMessage(id, RoleUser, content, "", clean)
+}
+
+// CleanRefs trims, de-duplicates and validates document reference paths. Only
+// Markdown documents (.md, .markdown) can be referenced.
+func CleanRefs(refs []string) ([]string, error) {
+	var out []string
+	seen := map[string]bool{}
+	for _, r := range refs {
+		r = strings.TrimSpace(r)
+		if r == "" || seen[r] {
+			continue
+		}
+		if len(r) > MaxRefPathBytes {
+			return nil, core.Invalidf("document path exceeds %d bytes", MaxRefPathBytes)
+		}
+		if ext := strings.ToLower(path.Ext(r)); ext != ".md" && ext != ".markdown" {
+			return nil, core.Invalidf("only Markdown documents can be referenced")
+		}
+		for _, c := range r {
+			if unicode.IsControl(c) {
+				return nil, core.Invalidf("document path has control characters")
+			}
+		}
+		seen[r] = true
+		out = append(out, r)
+	}
+	if len(out) > MaxRefsPerMessage {
+		return nil, core.Invalidf("a message can reference at most %d documents", MaxRefsPerMessage)
+	}
+	return out, nil
+}
+
+func (s *Store) appendMessage(id, role, content, model string, refs []string) (Conversation, error) {
 	if role != RoleUser && role != RoleAssistant {
 		return Conversation{}, core.Invalidf("role must be %q or %q", RoleUser, RoleAssistant)
 	}
@@ -230,7 +291,10 @@ func (s *Store) AppendWithModel(id, role, content, model string) (Conversation, 
 	if role != RoleAssistant {
 		model = ""
 	}
-	c.Messages = append(c.Messages, Message{Role: role, Content: content, At: now, Model: cleanModel(model)})
+	if role != RoleUser {
+		refs = nil
+	}
+	c.Messages = append(c.Messages, Message{Role: role, Content: content, At: now, Model: cleanModel(model), Refs: refs})
 	c.Updated = now
 	if err := s.write(c); err != nil {
 		return Conversation{}, err
@@ -350,7 +414,15 @@ func render(c Conversation) []byte {
 		if m.Model != "" {
 			modelAttr = " model=" + m.Model
 		}
-		fmt.Fprintf(&b, "\n%srole=%s at=%s%s -->\n## %s\n\n", markerPrefix, m.Role, m.At.UTC().Format(time.RFC3339), modelAttr, heading)
+		refsAttr := ""
+		if len(m.Refs) > 0 {
+			esc := make([]string, len(m.Refs))
+			for i, r := range m.Refs {
+				esc[i] = url.PathEscape(r)
+			}
+			refsAttr = " refs=" + strings.Join(esc, ",")
+		}
+		fmt.Fprintf(&b, "\n%srole=%s at=%s%s%s -->\n## %s\n\n", markerPrefix, m.Role, m.At.UTC().Format(time.RFC3339), modelAttr, refsAttr, heading)
 		for _, line := range strings.Split(m.Content, "\n") {
 			if escapePattern.MatchString(line) {
 				line = `\` + line
@@ -477,7 +549,7 @@ func parse(id string, data []byte) (Conversation, error) {
 			if err != nil {
 				return Conversation{}, fmt.Errorf("conversation %s: bad message time", id)
 			}
-			cur = &Message{Role: m[1], At: at.UTC(), Model: m[3]}
+			cur = &Message{Role: m[1], At: at.UTC(), Model: m[3], Refs: parseRefs(m[4])}
 			i++ // skip the "## Role" heading that follows the marker
 			continue
 		}
@@ -491,6 +563,21 @@ func parse(id string, data []byte) (Conversation, error) {
 	}
 	flush()
 	return c, nil
+}
+
+// parseRefs reads the refs= marker attribute: comma-separated, each path
+// percent-encoded. An entry that does not decode is skipped.
+func parseRefs(attr string) []string {
+	if attr == "" {
+		return nil
+	}
+	var out []string
+	for _, part := range strings.Split(attr, ",") {
+		if r, err := url.PathUnescape(part); err == nil && r != "" {
+			out = append(out, r)
+		}
+	}
+	return out
 }
 
 func normalizeContent(s string) string {

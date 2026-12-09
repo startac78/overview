@@ -4,6 +4,15 @@ import { api, ApiError } from "../api";
 import type { AIModel, Conversation, ConversationSummary, DiscoveredModel } from "../api";
 import { renderChatMarkdown } from "../markdown/chat";
 import { elapsedSeconds, formatElapsed, isAbort, pendingHint } from "../workspace/pending";
+import {
+  MAX_REFS,
+  docLabel,
+  filterDocs,
+  findMention,
+  flattenNotes,
+  removeMention,
+} from "../workspace/docpicker";
+import type { DocOption, Mention } from "../workspace/docpicker";
 
 const activeTab = ref("chat");
 const tabs = [
@@ -77,6 +86,118 @@ const canRetry = computed(() => {
   const msgs = active.value?.messages ?? [];
   return !busy.value && msgs.length > 0 && msgs[msgs.length - 1].role === "user";
 });
+
+// Overview documents attached to the message being written. Typing "@" opens
+// a list of documents; the chosen ones are shown as chips and sent with the
+// message so the model can read them.
+const textareaEl = ref<HTMLTextAreaElement | null>(null);
+const allDocs = ref<DocOption[]>([]);
+const docsError = ref("");
+let docsLoadedAt = 0;
+const refs = ref<DocOption[]>([]);
+const mention = ref<Mention | null>(null);
+const pickIndex = ref(0);
+const pickerItems = computed(() =>
+  mention.value
+    ? filterDocs(
+        allDocs.value,
+        mention.value.query,
+        refs.value.map((r) => r.path),
+      )
+    : [],
+);
+const refsFull = computed(() => refs.value.length >= MAX_REFS);
+
+async function loadDocs() {
+  if (allDocs.value.length > 0 && Date.now() - docsLoadedAt < 60_000) return;
+  try {
+    allDocs.value = flattenNotes(await api.tree());
+    docsLoadedAt = Date.now();
+    docsError.value = "";
+  } catch (e) {
+    docsError.value = errMessage(e);
+  }
+}
+
+// updateMention looks at the text before the caret to decide whether the
+// document list is open. It reads the element itself because the bound value
+// lags behind while a Korean/Japanese word is still being composed.
+function updateMention() {
+  const el = textareaEl.value;
+  const m = el && !refsFull.value ? findMention(el.value, el.selectionStart ?? 0) : null;
+  mention.value = m;
+  pickIndex.value = 0;
+  if (m) void loadDocs();
+}
+
+function closePicker() {
+  mention.value = null;
+}
+
+async function chooseDoc(d: DocOption) {
+  const el = textareaEl.value;
+  const m = mention.value;
+  if (!el || !m || refsFull.value || refs.value.some((r) => r.path === d.path)) return;
+  const cut = removeMention(el.value, m);
+  input.value = cut.text;
+  refs.value = [...refs.value, d];
+  mention.value = null;
+  await nextTick();
+  el.focus();
+  el.setSelectionRange(cut.caret, cut.caret);
+}
+
+function removeRef(path: string) {
+  refs.value = refs.value.filter((r) => r.path !== path);
+  textareaEl.value?.focus();
+}
+
+// startMention is the "@" button: it types the "@" for people who do not know
+// the shortcut.
+async function startMention() {
+  const el = textareaEl.value;
+  if (!el || refsFull.value) return;
+  const pos = el.selectionStart ?? el.value.length;
+  const before = el.value.slice(0, pos);
+  const lead = before !== "" && !/\s$/.test(before) ? " " : "";
+  input.value = before + lead + "@" + el.value.slice(pos);
+  await nextTick();
+  const caret = before.length + lead.length + 1;
+  el.focus();
+  el.setSelectionRange(caret, caret);
+  updateMention();
+}
+
+function onKeydown(e: KeyboardEvent) {
+  if (e.isComposing) return; // keep Korean/Japanese IME composition intact
+  const items = pickerItems.value;
+  if (mention.value) {
+    if (e.key === "ArrowDown" && items.length) {
+      e.preventDefault();
+      pickIndex.value = (pickIndex.value + 1) % items.length;
+      return;
+    }
+    if (e.key === "ArrowUp" && items.length) {
+      e.preventDefault();
+      pickIndex.value = (pickIndex.value - 1 + items.length) % items.length;
+      return;
+    }
+    if ((e.key === "Enter" || e.key === "Tab") && !e.shiftKey && items.length) {
+      e.preventDefault();
+      void chooseDoc(items[Math.min(pickIndex.value, items.length - 1)]);
+      return;
+    }
+    if (e.key === "Escape") {
+      e.preventDefault();
+      closePicker();
+      return;
+    }
+  }
+  if (e.key === "Enter" && !e.shiftKey && !e.ctrlKey && !e.altKey && !e.metaKey) {
+    e.preventDefault();
+    void send();
+  }
+}
 
 // While a request is pending: when it started, the clock tick, and the handle
 // that lets the person stop waiting. Date.now() differences keep the count
@@ -300,6 +421,12 @@ async function send(retry = false) {
   if (busy.value || !canChat.value) return;
   const text = retry ? "" : input.value.trim();
   if (!retry && !text) return;
+  const sentRefs = retry ? [] : refs.value.slice();
+  // The draft (text and chosen documents) is put back if nothing was stored.
+  const restoreDraft = () => {
+    input.value = text;
+    refs.value = sentRefs;
+  };
 
   busy.value = true;
   clearError();
@@ -318,11 +445,24 @@ async function send(retry = false) {
     }
     const conv = active.value;
     if (!retry) {
-      conv.messages.push({ role: "user", content: text, at: new Date().toISOString() });
+      conv.messages.push({
+        role: "user",
+        content: text,
+        at: new Date().toISOString(),
+        ...(sentRefs.length ? { refs: sentRefs.map((r) => r.path) } : {}),
+      });
       input.value = "";
+      refs.value = [];
+      mention.value = null;
       await scrollToEnd();
     }
-    const res = await api.sendConversationMessage(conv.id, text, activeModelId.value, signal);
+    const res = await api.sendConversationMessage(
+      conv.id,
+      text,
+      activeModelId.value,
+      signal,
+      sentRefs.map((r) => r.path),
+    );
     active.value = res.conversation;
     upsert(res.conversation);
   } catch (e) {
@@ -341,12 +481,12 @@ async function send(retry = false) {
         const stored = await api.getConversation(id);
         active.value = stored;
         upsert(stored);
-        if (!retry && stored.messages.length <= before) input.value = text;
+        if (!retry && stored.messages.length <= before) restoreDraft();
       } catch {
-        if (!retry) input.value = text;
+        if (!retry) restoreDraft();
       }
     } else if (!retry) {
-      input.value = text;
+      restoreDraft();
     }
   } finally {
     stopClock();
@@ -354,12 +494,6 @@ async function send(retry = false) {
     busy.value = false;
     if (!unmounted) await scrollToEnd();
   }
-}
-
-function onEnter(e: KeyboardEvent) {
-  if (e.isComposing) return; // keep Korean/Japanese IME composition intact
-  e.preventDefault();
-  void send();
 }
 
 onMounted(async () => {
@@ -517,6 +651,9 @@ onMounted(async () => {
                 <!-- Replies are Markdown from a model: rendered and sanitized. Your own messages stay plain text. -->
                 <div v-if="m.role === 'assistant'" class="wsc-body wsc-md" v-html="renderChatMarkdown(m.content)"></div>
                 <div v-else class="wsc-body">{{ m.content }}</div>
+                <div v-if="m.role === 'user' && m.refs?.length" class="wsc-refs">
+                  <span v-for="p in m.refs" :key="p" class="wsc-ref" :title="p">{{ docLabel(p) }}</span>
+                </div>
               </div>
               <div v-if="busy" class="wsc-msg assistant">
                 <div class="wsc-role">Assistant</div>
@@ -538,17 +675,61 @@ onMounted(async () => {
               The selected model is not available. Choose another model above, or configure AI in Settings.
             </div>
 
-            <form class="wsc-composer" @submit.prevent="send()">
-              <textarea
-                v-model="input"
-                rows="2"
-                placeholder="Start a conversation about your project…"
-                :disabled="busy || !canChat"
-                @keydown.enter.exact="onEnter"
-              ></textarea>
-              <button type="submit" :disabled="busy || !canChat || !input.trim()">Send</button>
-            </form>
-            <div class="wsc-hint">Enter to send · Shift+Enter for a new line · saved as Markdown</div>
+            <div class="wsc-compose">
+              <div v-if="mention" class="wsc-picker" role="listbox" aria-label="Overview documents">
+                <button
+                  v-for="(d, i) in pickerItems"
+                  :key="d.path"
+                  type="button"
+                  role="option"
+                  class="wsc-pick"
+                  :class="{ on: i === pickIndex }"
+                  :aria-selected="i === pickIndex"
+                  @mousedown.prevent
+                  @click="chooseDoc(d)"
+                >
+                  <span class="wsc-pick-title">{{ d.title }}</span>
+                  <span class="wsc-pick-path">{{ d.path }}</span>
+                </button>
+                <div v-if="docsError" class="wsc-pick-empty">Could not load documents: {{ docsError }}</div>
+                <div v-else-if="pickerItems.length === 0" class="wsc-pick-empty">No matching documents</div>
+              </div>
+              <div v-if="refs.length" class="wsc-chips">
+                <span v-for="r in refs" :key="r.path" class="wsc-chip" :title="r.path">
+                  {{ docLabel(r.path, r.title) }}
+                  <button type="button" :aria-label="'Remove ' + r.title" @click="removeRef(r.path)">×</button>
+                </span>
+                <span v-if="refsFull" class="wsc-chip-note">Up to {{ MAX_REFS }} documents per message</span>
+              </div>
+              <form class="wsc-composer" @submit.prevent="send()">
+                <textarea
+                  ref="textareaEl"
+                  v-model="input"
+                  rows="2"
+                  placeholder="Start a conversation about your project…  (type @ to attach a document)"
+                  :disabled="busy || !canChat"
+                  @keydown="onKeydown"
+                  @input="updateMention"
+                  @click="updateMention"
+                  @keyup.left="updateMention"
+                  @keyup.right="updateMention"
+                  @blur="closePicker"
+                ></textarea>
+                <button
+                  type="button"
+                  class="wsc-attach"
+                  title="Attach an Overview document"
+                  :disabled="busy || !canChat || refsFull"
+                  @click="startMention"
+                >
+                  @
+                </button>
+                <button type="submit" :disabled="busy || !canChat || !input.trim()">Send</button>
+              </form>
+            </div>
+            <div class="wsc-hint">
+              Enter to send · Shift+Enter for a new line · @ to attach a document · saved as Markdown
+            </div>
           </div>
         </template>
 
@@ -971,6 +1152,97 @@ onMounted(async () => {
 }
 .wsc-error.limit {
   border-left: 3px solid var(--text-muted);
+}
+.wsc-compose {
+  position: relative;
+}
+.wsc-picker {
+  position: absolute;
+  left: 0;
+  right: 0;
+  bottom: 100%;
+  z-index: 5;
+  display: flex;
+  flex-direction: column;
+  max-height: 260px;
+  margin-bottom: 4px;
+  overflow-y: auto;
+  border: 1px solid var(--border-strong);
+  border-radius: 10px;
+  background: var(--bg-panel);
+  box-shadow: 0 6px 20px rgba(0, 0, 0, 0.35);
+}
+.wsc-pick {
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+  padding: 7px 12px;
+  border: 0;
+  background: transparent;
+  color: var(--text);
+  text-align: left;
+  cursor: pointer;
+}
+.wsc-pick.on,
+.wsc-pick:hover {
+  background: var(--accent-soft);
+}
+.wsc-pick-title {
+  font-size: var(--text-sm);
+}
+.wsc-pick-path {
+  font-size: var(--text-xs);
+  color: var(--text-faint);
+}
+.wsc-pick-empty {
+  padding: 9px 12px;
+  font-size: var(--text-sm);
+  color: var(--text-muted);
+}
+.wsc-chips {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  margin-top: 6px;
+}
+.wsc-chip,
+.wsc-ref {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  max-width: 260px;
+  padding: 2px 8px;
+  overflow: hidden;
+  border: 1px solid var(--border-strong);
+  border-radius: 999px;
+  background: var(--accent-soft);
+  font-size: var(--text-xs);
+  color: var(--text);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.wsc-chip button {
+  padding: 0 2px;
+  border: 0;
+  background: transparent;
+  color: var(--text-muted);
+  font-size: var(--text-sm);
+  line-height: 1;
+  cursor: pointer;
+}
+.wsc-chip-note {
+  font-size: var(--text-xs);
+  color: var(--text-faint);
+}
+.wsc-refs {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  gap: 6px;
+}
+.wsc-composer .wsc-attach {
+  padding: 9px 12px;
 }
 .wsc-hint {
   margin-top: 6px;

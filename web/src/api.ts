@@ -370,6 +370,8 @@ export interface ConversationMessage {
   at: string;
   // Provider model that wrote an assistant message (absent on older messages).
   model?: string;
+  // Overview documents (paths) the user attached to this message.
+  refs?: string[];
 }
 
 // A model that can answer in the AI Workspace. API keys are never returned.
@@ -725,16 +727,18 @@ export const api = {
   // Sends a user message and returns the stored conversation with the AI reply.
   // An empty content retries the reply to a trailing user message. When the AI
   // request fails the user message is still saved, so reload the conversation.
+  // refs are paths of Overview documents the model gets to read for this message.
   async sendConversationMessage(
     id: string,
     content: string,
     model?: string,
     signal?: AbortSignal,
+    refs?: string[],
   ): Promise<{ conversation: Conversation; reply: string; model: string }> {
     const res = await fetch(`${BASE}/ai/conversations/${encodeURIComponent(id)}/messages`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ content, model: model ?? "" }),
+      body: JSON.stringify({ content, model: model ?? "", ...(refs?.length ? { refs } : {}) }),
       signal,
     });
     return json<{ conversation: Conversation; reply: string; model: string }>(res);

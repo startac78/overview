@@ -31,6 +31,10 @@ type conversationMessageRequest struct {
 	// Model picks the model that answers: "default" or the id of an added
 	// model. When empty, the model that was selected last is used.
 	Model string `json:"model"`
+	// Refs are paths of Overview documents attached to this message. They are
+	// stored with the message and their contents are given to the model. Ignored
+	// when Content is empty (a retry uses the references already stored).
+	Refs []string `json:"refs"`
 }
 
 func (s *Server) conversationStore(w http.ResponseWriter) (*conversation.Store, bool) {
@@ -176,14 +180,32 @@ func (s *Server) handleConversationMessage(w http.ResponseWriter, r *http.Reques
 			return
 		}
 	} else {
-		conv, err = store.Append(id, conversation.RoleUser, req.Content)
+		refs, rerr := conversation.CleanRefs(req.Refs)
+		if rerr != nil {
+			s.writeDomainError(w, rerr)
+			return
+		}
+		// Check the documents before anything is stored, so a bad reference
+		// leaves no unanswered message behind.
+		for _, p := range refs {
+			if _, gerr := s.svc.GetNote(ctx, p); gerr != nil {
+				if errors.Is(gerr, core.ErrNotFound) || errors.Is(gerr, core.ErrInvalid) {
+					writeError(w, http.StatusBadRequest, "document not found: "+p)
+				} else {
+					s.logger.Warn("conversation reference unreadable", "path", p, "error", gerr)
+					writeError(w, http.StatusBadRequest, "document could not be read: "+p)
+				}
+				return
+			}
+		}
+		conv, err = store.AppendUser(id, req.Content, refs)
 	}
 	if err != nil {
 		s.writeDomainError(w, err)
 		return
 	}
 
-	history := historyForModel(conv.Messages)
+	history := withContext(historyForModel(conv.Messages), buildContext(ctx, s.svc, contextPaths(conv.Messages)))
 	reply, modelName, err := s.chatWithModel(ctx, modelID, history)
 	if err != nil {
 		s.logger.Warn("conversation ai request failed", "conversation", id, "model", modelName, "error", err)

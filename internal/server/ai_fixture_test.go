@@ -17,6 +17,8 @@ import (
 type workspaceFixture struct {
 	URL     string
 	ConvDir string
+	Svc     *service.Service // to create notes the conversations can reference
+	notes   string
 }
 
 // newWorkspaceFixture builds a server with AI Workspace wired the way app.go
@@ -52,7 +54,7 @@ func newWorkspaceFixture(t *testing.T, baseURL, apiKey, model string) *workspace
 		Conversations:  convStore,
 	}).Handler())
 	t.Cleanup(ts.Close)
-	return &workspaceFixture{URL: ts.URL, ConvDir: convDir}
+	return &workspaceFixture{URL: ts.URL, ConvDir: convDir, Svc: svc, notes: notes}
 }
 
 func (f *workspaceFixture) newConversation(t *testing.T) string {
@@ -63,4 +65,12 @@ func (f *workspaceFixture) newConversation(t *testing.T) string {
 		t.Fatalf("conversation was not created: %v", body)
 	}
 	return id
+}
+
+// removeNote deletes a note file behind the service's back, like an outside edit.
+func (f *workspaceFixture) removeNote(t *testing.T, path string) {
+	t.Helper()
+	if err := os.Remove(filepath.Join(f.notes, filepath.FromSlash(path))); err != nil {
+		t.Fatal(err)
+	}
 }

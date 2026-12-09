@@ -314,3 +314,127 @@ func TestModelRecordedAndOldFormatStillParses(t *testing.T) {
 		t.Fatalf("old format: %+v %v", oldConv, err)
 	}
 }
+
+func TestRefsRoundTripInMarker(t *testing.T) {
+	s := newStore(t)
+	c, _ := s.Create("")
+	paths := []string{
+		"02_ARCHITECURE/설계 문서.md",
+		"notes/a,b.md",
+		"x y/z%20.md",
+		"weird --> name.md",
+		"한글/폴더/문서.md",
+	}
+	c, err := s.AppendUser(c.ID, "이 문서들을 봐 줘", paths)
+	if err != nil {
+		t.Fatal(err)
+	}
+	c, _ = s.AppendWithModel(c.ID, RoleAssistant, "답", "m")
+	c, _ = s.AppendUser(c.ID, "참조 없음", nil)
+
+	raw, _ := os.ReadFile(filepath.Join(s.Dir(), c.ID+".md"))
+	// Every marker stays a single line that the parser accepts, whatever the paths hold.
+	for _, line := range strings.Split(string(raw), "\n") {
+		if strings.HasPrefix(line, "<!-- overview:message") && !markerPattern.MatchString(line) {
+			t.Fatalf("marker not parseable: %q", line)
+		}
+	}
+	got, err := s.Get(c.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(got.Messages) != 3 {
+		t.Fatalf("messages = %d", len(got.Messages))
+	}
+	if strings.Join(got.Messages[0].Refs, "|") != strings.Join(paths, "|") {
+		t.Fatalf("refs = %q, want %q", got.Messages[0].Refs, paths)
+	}
+	if got.Messages[0].Content != "이 문서들을 봐 줘" || got.Messages[1].Content != "답" || got.Messages[1].Model != "m" {
+		t.Fatalf("content or model damaged: %+v", got.Messages)
+	}
+	if len(got.Messages[1].Refs) != 0 || len(got.Messages[2].Refs) != 0 {
+		t.Fatalf("unexpected refs: %+v", got.Messages)
+	}
+	// The document body is never written to the conversation file.
+	if strings.Contains(string(raw), "문서 본문") {
+		t.Fatal("conversation file must hold paths only")
+	}
+}
+
+func TestCleanRefs(t *testing.T) {
+	got, err := CleanRefs([]string{" a.md ", "", "a.md", "b.md", "   "})
+	if err != nil || strings.Join(got, "|") != "a.md|b.md" {
+		t.Fatalf("got %q err %v", got, err)
+	}
+	if got, err := CleanRefs(nil); err != nil || len(got) != 0 {
+		t.Fatalf("nil: %q %v", got, err)
+	}
+	five := []string{"1.md", "2.md", "3.md", "4.md", "5.md"}
+	if _, err := CleanRefs(five); err != nil {
+		t.Fatalf("five refs must be allowed: %v", err)
+	}
+	// Duplicates do not count toward the limit.
+	if _, err := CleanRefs(append(five, "5.md", "1.md")); err != nil {
+		t.Fatalf("duplicates must not count: %v", err)
+	}
+	for name, bad := range map[string][]string{
+		"too many":     {"1.md", "2.md", "3.md", "4.md", "5.md", "6.md"},
+		"too long":     {strings.Repeat("a", MaxRefPathBytes-2) + ".md"},
+		"not markdown": {"notes/pic.png"},
+		"no extension": {"notes/readme"},
+		"dir like":     {"notes/"},
+		"control char": {"a\nb.md"},
+		"nul":          {"a\x00.md"},
+	} {
+		if _, err := CleanRefs(bad); !errors.Is(err, core.ErrInvalid) {
+			t.Errorf("%s: err = %v, want ErrInvalid", name, err)
+		}
+	}
+	if _, err := CleanRefs([]string{strings.Repeat("a", MaxRefPathBytes-3) + ".md"}); err != nil {
+		t.Errorf("a path of exactly the limit must be allowed: %v", err)
+	}
+}
+
+func TestAppendUserValidationAndNoRefsOnAssistant(t *testing.T) {
+	s := newStore(t)
+	c, _ := s.Create("")
+	if _, err := s.AppendUser(c.ID, "x", []string{"1.md", "2.md", "3.md", "4.md", "5.md", "6.md"}); !errors.Is(err, core.ErrInvalid) {
+		t.Fatalf("too many refs: %v", err)
+	}
+	if _, err := s.AppendUser(c.ID, "   ", []string{"a.md"}); !errors.Is(err, core.ErrInvalid) {
+		t.Fatalf("empty content: %v", err)
+	}
+	got, _ := s.Get(c.ID)
+	if len(got.Messages) != 0 {
+		t.Fatalf("a rejected message must not be stored: %+v", got.Messages)
+	}
+	// Refs on an assistant message are dropped, not stored.
+	if _, err := s.appendMessage(c.ID, RoleAssistant, "a", "m", []string{"x.md"}); err != nil {
+		t.Fatal(err)
+	}
+	got, _ = s.Get(c.ID)
+	if len(got.Messages) != 1 || len(got.Messages[0].Refs) != 0 {
+		t.Fatalf("assistant refs kept: %+v", got.Messages)
+	}
+}
+
+func TestRefsFileFromOlderMarkerAndBadEscapes(t *testing.T) {
+	s := newStore(t)
+	id := "01ARZ3NDEKTSV4RRFFQ69G5FAW"
+	file := "---\nid: " + id + "\ntitle: \"t\"\ncreated: \"2026-12-06T02:00:00Z\"\nupdated: \"2026-12-06T02:00:00Z\"\ntype: conversation\nstatus: active\n---\n\n# Conversation\n\n" +
+		"<!-- overview:message role=user at=2026-12-06T02:00:00Z refs=a.md,%ZZ,,b%2Fc.md -->\n## User\n\nq\n\n" +
+		"<!-- overview:message role=assistant at=2026-12-06T02:00:05Z model=m -->\n## Assistant\n\nans\n"
+	if err := os.WriteFile(filepath.Join(s.Dir(), id+".md"), []byte(file), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	got, err := s.Get(id)
+	if err != nil || len(got.Messages) != 2 {
+		t.Fatalf("%+v %v", got, err)
+	}
+	if strings.Join(got.Messages[0].Refs, "|") != "a.md|b/c.md" { // the undecodable and empty entries are skipped
+		t.Fatalf("refs = %q", got.Messages[0].Refs)
+	}
+	if got.Messages[1].Model != "m" || got.Messages[1].Content != "ans" {
+		t.Fatalf("assistant message: %+v", got.Messages[1])
+	}
+}
