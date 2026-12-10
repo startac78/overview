@@ -532,13 +532,13 @@ func TestCleanFiles(t *testing.T) {
 		t.Errorf("a file of exactly the limit must be accepted: %v", err)
 	}
 	for name, in := range map[string][]NewFile{
-		"too many":  {{"1", "x"}, {"2", "x"}, {"3", "x"}, {"4", "x"}},
-		"too large": {{"big.txt", big + "a"}},
-		"binary":    {{"b.bin", "ab\x00cd"}},
-		"not utf8":  {{"u.txt", "ab\xff\xfecd"}},
-		"empty":     {{"e.txt", ""}},
-		"blank":     {{"e.txt", " \n\t\r\n"}},
-		"bom only":  {{"e.txt", "\xef\xbb\xbf"}},
+		"too many":  {{Name: "1", Content: "x"}, {Name: "2", Content: "x"}, {Name: "3", Content: "x"}, {Name: "4", Content: "x"}},
+		"too large": {{Name: "big.txt", Content: big + "a"}},
+		"binary":    {{Name: "b.bin", Content: "ab\x00cd"}},
+		"not utf8":  {{Name: "u.txt", Content: "ab\xff\xfecd"}},
+		"empty":     {{Name: "e.txt", Content: ""}},
+		"blank":     {{Name: "e.txt", Content: " \n\t\r\n"}},
+		"bom only":  {{Name: "e.txt", Content: "\xef\xbb\xbf"}},
 	} {
 		if _, err := CleanFiles(in); !errors.Is(err, core.ErrInvalid) {
 			t.Errorf("%s: err = %v, want ErrInvalid", name, err)

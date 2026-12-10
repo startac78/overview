@@ -14,8 +14,48 @@ import (
 // fakeLiteLLM stands in for the LiteLLM proxy or NIM endpoint the server is
 // configured with. It lists models, answers chats, and records what it saw.
 type chatMsg struct {
-	Role    string `json:"role"`
-	Content string `json:"content"`
+	Role    string
+	Content string   // the text; the text parts joined when content is a list
+	Images  []string // data URLs of image parts
+}
+
+// UnmarshalJSON reads both shapes of "content": a plain string, and the list
+// of parts a request with pictures uses.
+func (m *chatMsg) UnmarshalJSON(b []byte) error {
+	var raw struct {
+		Role    string          `json:"role"`
+		Content json.RawMessage `json:"content"`
+	}
+	if err := json.Unmarshal(b, &raw); err != nil {
+		return err
+	}
+	m.Role = raw.Role
+	var text string
+	if json.Unmarshal(raw.Content, &text) == nil {
+		m.Content = text
+		return nil
+	}
+	var parts []struct {
+		Type     string `json:"type"`
+		Text     string `json:"text"`
+		ImageURL struct {
+			URL string `json:"url"`
+		} `json:"image_url"`
+	}
+	if err := json.Unmarshal(raw.Content, &parts); err != nil {
+		return err
+	}
+	var texts []string
+	for _, p := range parts {
+		switch p.Type {
+		case "text":
+			texts = append(texts, p.Text)
+		case "image_url":
+			m.Images = append(m.Images, p.ImageURL.URL)
+		}
+	}
+	m.Content = strings.Join(texts, "\n")
+	return nil
 }
 
 type fakeLiteLLM struct {
@@ -27,11 +67,13 @@ type fakeLiteLLM struct {
 	chatAuth  []string
 	listCode  int             // status for /models (0 = 200)
 	limited   map[string]bool // models answered with 429
+	noVision  map[string]bool // models answered with 400 when a picture is sent
+	reply     string          // when set, the text every chat answers with
 }
 
 func newFakeLiteLLM(t *testing.T, models ...string) *fakeLiteLLM {
 	t.Helper()
-	f := &fakeLiteLLM{limited: map[string]bool{}}
+	f := &fakeLiteLLM{limited: map[string]bool{}, noVision: map[string]bool{}}
 	f.Server = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		f.mu.Lock()
 		defer f.mu.Unlock()
@@ -59,12 +101,24 @@ func newFakeLiteLLM(t *testing.T, models ...string) *fakeLiteLLM {
 			f.chatModel = append(f.chatModel, body.Model)
 			f.chatMsgs = append(f.chatMsgs, body.Messages)
 			f.chatAuth = append(f.chatAuth, r.Header.Get("Authorization"))
+			if f.noVision[body.Model] {
+				for _, m := range body.Messages {
+					if len(m.Images) > 0 {
+						http.Error(w, `{"error":{"message":"model `+body.Model+` does not support image input"}}`, http.StatusBadRequest)
+						return
+					}
+				}
+			}
 			if f.limited[body.Model] {
 				http.Error(w, `{"error":{"message":"rate limit reached for `+body.Model+`"}}`, http.StatusTooManyRequests)
 				return
 			}
+			answer := "answer from " + body.Model
+			if f.reply != "" {
+				answer = f.reply
+			}
 			_ = json.NewEncoder(w).Encode(map[string]any{"choices": []any{map[string]any{
-				"message": map[string]any{"role": "assistant", "content": "answer from " + body.Model},
+				"message": map[string]any{"role": "assistant", "content": answer},
 			}}})
 		default:
 			http.NotFound(w, r)

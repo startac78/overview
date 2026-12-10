@@ -5,7 +5,9 @@ import (
 	"errors"
 	"io"
 	"net/http"
+	"strconv"
 	"strings"
+	"time"
 
 	"github.com/Overview-Note/overview/internal/ai"
 	"github.com/Overview-Note/overview/internal/aimodel"
@@ -18,6 +20,11 @@ import (
 // The existing stateless /ai/chat endpoint is unchanged.
 
 const maxConversationBody = 2 << 20
+
+// maxMessageBody is the limit for posting a message. Up to three pictures of
+// conversation.MaxImageBytes each travel in it as base64, which is a third
+// larger than the bytes.
+const maxMessageBody = 6 << 20
 
 type conversationCreateRequest struct {
 	Title string `json:"title"`
@@ -106,6 +113,44 @@ func (s *Server) handleConversationDelete(w http.ResponseWriter, r *http.Request
 	w.WriteHeader(http.StatusNoContent)
 }
 
+// isClientError reports whether the provider answered with a 4xx status.
+func isClientError(err error) bool {
+	se, ok := asStatusError(err)
+	return ok && se.Status >= 400 && se.Status < 500
+}
+
+// handleConversationFile serves a picture that was uploaded to a conversation,
+// so the page can show it again. Only pictures are served: the bytes are
+// checked, not the name, and the response cannot run anything.
+func (s *Server) handleConversationFile(w http.ResponseWriter, r *http.Request) {
+	store, ok := s.conversationStore(w)
+	if !ok {
+		return
+	}
+	fileID := r.PathValue("file")
+	if conversation.ImageMIME(fileID) == "" {
+		writeError(w, http.StatusNotFound, "not found")
+		return
+	}
+	data, err := store.ReadFileBytes(r.PathValue("id"), fileID)
+	if err != nil {
+		s.writeDomainError(w, err)
+		return
+	}
+	mime := http.DetectContentType(data)
+	if !strings.HasPrefix(mime, "image/") {
+		writeError(w, http.StatusNotFound, "not found")
+		return
+	}
+	h := w.Header()
+	h.Set("Content-Type", mime)
+	h.Set("X-Content-Type-Options", "nosniff")
+	h.Set("Content-Security-Policy", "default-src 'none'; sandbox")
+	h.Set("Cache-Control", "private, max-age=3600")
+	h.Set("Content-Length", strconv.Itoa(len(data)))
+	_, _ = w.Write(data)
+}
+
 // historyForModel converts the stored messages to what is sent to a model.
 // A request that failed leaves its user message without an answer, so the next
 // question follows it directly. Chat templates of some models (Gemma is one)
@@ -114,12 +159,14 @@ func (s *Server) handleConversationDelete(w http.ResponseWriter, r *http.Request
 // therefore joined into one. The stored conversation is not changed.
 func historyForModel(msgs []conversation.Message) []ai.Message {
 	out := make([]ai.Message, 0, len(msgs))
-	for _, m := range msgs {
+	pendingFrom := trailingUserStart(msgs)
+	for i, m := range msgs {
+		content := m.Content + imageNotes(m, i >= pendingFrom)
 		if n := len(out); n > 0 && out[n-1].Role == m.Role {
-			out[n-1].Content += "\n\n" + m.Content
+			out[n-1].Content += "\n\n" + content
 			continue
 		}
-		out = append(out, ai.Message{Role: m.Role, Content: m.Content})
+		out = append(out, ai.Message{Role: m.Role, Content: content})
 	}
 	return out
 }
@@ -136,7 +183,7 @@ func (s *Server) handleConversationMessage(w http.ResponseWriter, r *http.Reques
 		return
 	}
 	var req conversationMessageRequest
-	r.Body = http.MaxBytesReader(w, r.Body, maxConversationBody)
+	r.Body = http.MaxBytesReader(w, r.Body, maxMessageBody)
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		writeError(w, http.StatusBadRequest, "invalid json body")
 		return
@@ -214,8 +261,13 @@ func (s *Server) handleConversationMessage(w http.ResponseWriter, r *http.Reques
 		return
 	}
 
+	started := time.Now()
 	readFile := func(fileID string) (string, error) { return store.ReadFile(id, fileID) }
-	history := withContext(historyForModel(conv.Messages), buildContext(ctx, s.svc, readFile, contextItems(conv.Messages)))
+	readBytes := func(fileID string) ([]byte, error) { return store.ReadFileBytes(id, fileID) }
+	items := projectContextItems(conv.Project, contextItems(conv.Messages))
+	history := withContext(historyForModel(conv.Messages), buildContext(ctx, s.svc, readFile, items))
+	images, missing := replyImages(conv.Messages, readBytes)
+	history = withImages(history, images, missing)
 	reply, modelName, err := s.chatWithModel(ctx, modelID, history)
 	if err != nil {
 		s.logger.Warn("conversation ai request failed", "conversation", id, "model", modelName, "error", err)
@@ -224,6 +276,8 @@ func (s *Server) handleConversationMessage(w http.ResponseWriter, r *http.Reques
 			writeErrorCode(w, http.StatusTooManyRequests, "ai_limit", limitMessage(modelName, err))
 		case errors.Is(err, core.ErrNotFound), errors.Is(err, core.ErrInvalid):
 			s.writeDomainError(w, err)
+		case len(images) > 0 && isClientError(err):
+			writeError(w, http.StatusBadGateway, imageRejected(modelName, err))
 		default:
 			writeError(w, http.StatusBadGateway, err.Error())
 		}
@@ -233,7 +287,7 @@ func (s *Server) handleConversationMessage(w http.ResponseWriter, r *http.Reques
 		writeError(w, http.StatusBadGateway, "AI returned an empty reply")
 		return
 	}
-	conv, err = store.AppendWithModel(id, conversation.RoleAssistant, reply, modelName)
+	conv, err = store.AppendReply(id, reply, modelName, time.Since(started))
 	if err != nil {
 		s.writeDomainError(w, err)
 		return

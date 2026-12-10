@@ -362,6 +362,8 @@ export interface ConversationSummary {
   created: string;
   updated: string;
   status: string;
+  // Overview folder of the project this conversation belongs to, if any.
+  project?: string;
 }
 
 export interface ConversationMessage {
@@ -372,8 +374,83 @@ export interface ConversationMessage {
   model?: string;
   // Overview documents (paths) the user attached to this message.
   refs?: string[];
-  // Text files uploaded with this message.
-  files?: { id: string; name: string }[];
+  // Text files and images uploaded with this message. url is only set on a
+  // message that has not been stored yet: a local preview of a picture.
+  files?: ConversationFile[];
+  // How long the model took to answer, in milliseconds (assistant messages).
+  tookMs?: number;
+}
+
+export interface ConversationFile {
+  id: string;
+  name: string;
+  image?: boolean;
+  url?: string;
+}
+
+// A file to send with a message: text (content) or a picture (data, base64).
+export interface OutgoingFile {
+  name: string;
+  content?: string;
+  data?: string;
+}
+
+// A project is a folder of Markdown in the vault (see internal/server).
+export interface ProjectFile {
+  path: string;
+  title: string;
+  updated?: string;
+}
+
+export interface ProjectInfo {
+  name: string;
+  path: string;
+  status?: string;
+  type?: string;
+  updated?: string;
+  history: number;
+  files: ProjectFile[];
+}
+
+export type ProjectType = "general" | "system" | "study" | "investment";
+
+export interface ProjectDraft {
+  name: string;
+  purpose: string;
+  done: string;
+  doing: string;
+  next: string;
+  questions: string;
+  model: string;
+}
+
+export interface ProjectCreateInput {
+  name: string;
+  type: ProjectType;
+  root?: string;
+  purpose?: string;
+  done?: string;
+  doing?: string;
+  next?: string;
+  questions?: string;
+  conversationId?: string;
+  saveConversation?: boolean;
+  utcOffsetMinutes: number;
+  dryRun?: boolean;
+}
+
+// What a dry run reports: the folder and the documents that would be created,
+// with paths relative to the folder.
+export interface ProjectPreview {
+  project: string;
+  files: { path: string; body: string }[];
+  dryRun: true;
+}
+
+export interface ProjectCreated {
+  project: ProjectInfo;
+  files: string[]; // full paths of the notes created
+  conversation?: Conversation;
 }
 
 // A model that can answer in the AI Workspace. API keys are never returned.
@@ -719,6 +796,81 @@ export const api = {
     return json<Conversation>(res);
   },
 
+  // Renames a conversation. The title is trimmed by the server.
+  async renameConversation(id: string, title: string): Promise<Conversation> {
+    const res = await fetch(`${BASE}/ai/conversations/${encodeURIComponent(id)}`, {
+      method: "PATCH",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ title }),
+    });
+    return json<Conversation>(res);
+  },
+
+  // Moves a conversation into a project folder, or out of one with "".
+  async setConversationProject(id: string, project: string): Promise<Conversation> {
+    const res = await fetch(`${BASE}/ai/conversations/${encodeURIComponent(id)}`, {
+      method: "PATCH",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ project }),
+    });
+    return json<Conversation>(res);
+  },
+
+  // Saves a snapshot of the conversation to the project's work-history.
+  async saveConversation(
+    id: string,
+    utcOffsetMinutes: number,
+    project = "",
+  ): Promise<{ path: string; conversation: Conversation }> {
+    const res = await fetch(`${BASE}/ai/conversations/${encodeURIComponent(id)}/save`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ utcOffsetMinutes, ...(project ? { project } : {}) }),
+    });
+    return json<{ path: string; conversation: Conversation }>(res);
+  },
+
+  // URL of a picture uploaded to a conversation, for <img src>.
+  conversationFileUrl(id: string, fileId: string): string {
+    return `${BASE}/ai/conversations/${encodeURIComponent(id)}/files/${encodeURIComponent(fileId)}`;
+  },
+
+  async listProjects(): Promise<{ root: string; projects: ProjectInfo[] }> {
+    const res = await fetch(`${BASE}/ai/projects`);
+    return json<{ root: string; projects: ProjectInfo[] }>(res);
+  },
+
+  // Asks a model to propose the starting text of a project. Nothing is created.
+  async draftProject(conversationId: string, model: string, signal?: AbortSignal): Promise<ProjectDraft> {
+    const res = await fetch(`${BASE}/ai/projects/draft`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ conversationId, model }),
+      signal,
+    });
+    return json<ProjectDraft>(res);
+  },
+
+  // Creates a project. It never overwrites: an existing project is a 409.
+  async createProject(input: Omit<ProjectCreateInput, "dryRun">): Promise<ProjectCreated> {
+    const res = await fetch(`${BASE}/ai/projects`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(input),
+    });
+    return json<ProjectCreated>(res);
+  },
+
+  // Shows what createProject would write, without writing anything.
+  async previewProject(input: Omit<ProjectCreateInput, "dryRun">): Promise<ProjectPreview> {
+    const res = await fetch(`${BASE}/ai/projects`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ ...input, dryRun: true }),
+    });
+    return json<ProjectPreview>(res);
+  },
+
   async deleteConversation(id: string): Promise<void> {
     const res = await fetch(`${BASE}/ai/conversations/${encodeURIComponent(id)}`, {
       method: "DELETE",
@@ -736,7 +888,7 @@ export const api = {
     model?: string,
     signal?: AbortSignal,
     refs?: string[],
-    files?: { name: string; content: string }[],
+    files?: OutgoingFile[],
   ): Promise<{ conversation: Conversation; reply: string; model: string }> {
     const res = await fetch(`${BASE}/ai/conversations/${encodeURIComponent(id)}/messages`, {
       method: "POST",

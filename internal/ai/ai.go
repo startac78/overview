@@ -6,6 +6,7 @@ package ai
 import (
 	"bytes"
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -62,6 +63,52 @@ func IsLimitError(err error) bool {
 type Message struct {
 	Role    string `json:"role"` // system | user | assistant
 	Content string `json:"content"`
+	// Images are pictures that go with Content. They are only ever sent to the
+	// provider; they are not part of the JSON this server accepts.
+	Images []Image `json:"-"`
+}
+
+// Image is a picture for a vision-capable model.
+type Image struct {
+	MIME string // image/png, image/jpeg, image/gif or image/webp
+	Data []byte
+}
+
+type contentPart struct {
+	Type     string    `json:"type"`
+	Text     string    `json:"text,omitempty"`
+	ImageURL *imageURL `json:"image_url,omitempty"`
+}
+
+type imageURL struct {
+	URL string `json:"url"`
+}
+
+// MarshalJSON writes the OpenAI-compatible form. A message without images keeps
+// the plain {"role","content":"text"} shape every provider understands. With
+// images, content becomes a list of parts: the text first, then each image as a
+// base64 data URL.
+func (m Message) MarshalJSON() ([]byte, error) {
+	if len(m.Images) == 0 {
+		return json.Marshal(struct {
+			Role    string `json:"role"`
+			Content string `json:"content"`
+		}{m.Role, m.Content})
+	}
+	parts := make([]contentPart, 0, len(m.Images)+1)
+	if m.Content != "" {
+		parts = append(parts, contentPart{Type: "text", Text: m.Content})
+	}
+	for _, img := range m.Images {
+		parts = append(parts, contentPart{
+			Type:     "image_url",
+			ImageURL: &imageURL{URL: "data:" + img.MIME + ";base64," + base64.StdEncoding.EncodeToString(img.Data)},
+		})
+	}
+	return json.Marshal(struct {
+		Role    string        `json:"role"`
+		Content []contentPart `json:"content"`
+	}{m.Role, parts})
 }
 
 // ToolCall is a function call requested by the assistant.

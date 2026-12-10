@@ -1,7 +1,9 @@
 package conversation
 
 import (
+	"encoding/base64"
 	"fmt"
+	"net/http"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -34,18 +36,65 @@ var fileIDPattern = regexp.MustCompile(`^[0-9]{3,6}-[^/\\\x00-\x1f]{1,120}$`)
 type FileRef struct {
 	ID   string `json:"id"`
 	Name string `json:"name"`
+	// Image is true for a picture; its type follows from the file name.
+	Image bool `json:"image,omitempty"`
 }
 
-// NewFile is a file to be saved with a message.
+// NewFile is a file to be saved with a message: a text file (Content) or an
+// image (Data, base64). After CleanFiles an image carries its decoded bytes in
+// raw and Content is empty.
 type NewFile struct {
 	Name    string `json:"name"`
-	Content string `json:"content"`
+	Content string `json:"content,omitempty"`
+	Data    string `json:"data,omitempty"`
+	raw     []byte
 }
 
-// CleanFiles checks uploaded files and returns them ready to store. Only text
-// is accepted: valid UTF-8 without NUL, not empty, at most MaxFileBytes. A
-// leading byte order mark is dropped and line endings become "\n". Names are
-// reduced to a safe plain file name.
+// imageTypes maps the extensions of the supported picture formats to their
+// MIME type. The extension of a stored image always matches its real format.
+var imageTypes = map[string]string{
+	".png":  "image/png",
+	".jpg":  "image/jpeg",
+	".jpeg": "image/jpeg",
+	".gif":  "image/gif",
+	".webp": "image/webp",
+}
+
+// ImageMIME returns the MIME type for a file name with a supported picture
+// extension, or "" for anything else.
+func ImageMIME(name string) string {
+	return imageTypes[strings.ToLower(filepath.Ext(name))]
+}
+
+// imageExt is the extension written for a detected MIME type.
+func imageExt(mime string) string {
+	switch mime {
+	case "image/png":
+		return ".png"
+	case "image/jpeg":
+		return ".jpg"
+	case "image/gif":
+		return ".gif"
+	case "image/webp":
+		return ".webp"
+	}
+	return ""
+}
+
+// CleanFiles checks uploaded files and returns them ready to store.
+//
+// A text file (Content) must be valid UTF-8 without NUL, not empty and at most
+// MaxFileBytes; a leading byte order mark is dropped and line endings become
+// "\n". A name with a picture extension is refused for text, so a stored image
+// is always an image.
+//
+// An image (Data, base64) is decoded and recognised by its bytes, not by its
+// name or the type the client claims: PNG, JPEG, GIF and WebP are accepted, at
+// most MaxImageBytes each. Its stored name gets
+// the extension of the real format.
+//
+// Names are reduced to a safe plain file name. Cleaning twice gives the same
+// result as cleaning once.
 func CleanFiles(in []NewFile) ([]NewFile, error) {
 	if len(in) == 0 {
 		return nil, nil
@@ -55,7 +104,41 @@ func CleanFiles(in []NewFile) ([]NewFile, error) {
 	}
 	out := make([]NewFile, 0, len(in))
 	for _, f := range in {
+		if f.raw != nil {
+			// Already cleaned: the handler checks the upload first and the store
+			// checks again, so cleaning must give the same result twice.
+			out = append(out, f)
+			continue
+		}
 		name := safeFileName(f.Name)
+		if f.Data != "" {
+			if f.Content != "" {
+				return nil, core.Invalidf("file %q must be either text or an image", name)
+			}
+			raw, err := base64.StdEncoding.DecodeString(f.Data)
+			if err != nil {
+				return nil, core.Invalidf("image %q is not valid base64", name)
+			}
+			if len(raw) > MaxImageBytes {
+				return nil, core.Invalidf("image %q is larger than %d KB", name, MaxImageBytes>>10)
+			}
+			ext := imageExt(http.DetectContentType(raw))
+			if ext == "" {
+				return nil, core.Invalidf("%q is not a supported image (PNG, JPEG, GIF or WebP)", name)
+			}
+			if ImageMIME(name) != "" {
+				name = strings.TrimSuffix(name, name[len(name)-len(filepath.Ext(name)):])
+			}
+			name = safeFileName(name)
+			if name == defaultFileName {
+				name = "image"
+			}
+			out = append(out, NewFile{Name: name + ext, raw: raw})
+			continue
+		}
+		if ImageMIME(name) != "" {
+			return nil, core.Invalidf("%q looks like an image; send it as an image", name)
+		}
 		c := strings.TrimPrefix(f.Content, "\uFEFF")
 		switch {
 		case len(c) > MaxFileBytes:
@@ -140,11 +223,15 @@ func (s *Store) saveFiles(c Conversation, files []NewFile) ([]FileRef, error) {
 	refs := make([]FileRef, 0, len(files))
 	for i, f := range files {
 		id := fmt.Sprintf("%03d-%s", next+i, f.Name)
-		if err := atomicWrite(filepath.Join(dir, id), []byte(f.Content)); err != nil {
+		data := f.raw
+		if data == nil {
+			data = []byte(f.Content)
+		}
+		if err := atomicWrite(filepath.Join(dir, id), data); err != nil {
 			s.removeFiles(c.ID, refs)
 			return nil, err
 		}
-		refs = append(refs, FileRef{ID: id, Name: f.Name})
+		refs = append(refs, FileRef{ID: id, Name: f.Name, Image: ImageMIME(f.Name) != ""})
 	}
 	return refs, nil
 }
@@ -157,22 +244,32 @@ func (s *Store) removeFiles(convID string, refs []FileRef) {
 
 // ReadFile returns the text of a file stored with a conversation.
 func (s *Store) ReadFile(convID, fileID string) (string, error) {
+	b, err := s.ReadFileBytes(convID, fileID)
+	if err != nil {
+		return "", err
+	}
+	return string(b), nil
+}
+
+// ReadFileBytes returns the bytes of a file stored with a conversation. Both
+// ids are validated, so no other path can be reached.
+func (s *Store) ReadFileBytes(convID, fileID string) ([]byte, error) {
 	if !ValidID(convID) {
-		return "", core.Invalidf("invalid conversation id")
+		return nil, core.Invalidf("invalid conversation id")
 	}
 	if !fileIDPattern.MatchString(fileID) {
-		return "", core.Invalidf("invalid file id")
+		return nil, core.Invalidf("invalid file id")
 	}
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	b, err := os.ReadFile(filepath.Join(s.filesDir(convID), fileID))
 	if err != nil {
 		if os.IsNotExist(err) {
-			return "", core.ErrNotFound
+			return nil, core.ErrNotFound
 		}
-		return "", err
+		return nil, err
 	}
-	return string(b), nil
+	return b, nil
 }
 
 // trashFiles moves a deleted conversation's files next to its trashed file.
@@ -200,7 +297,8 @@ func parseFiles(attr string) []FileRef {
 		if err != nil || !fileIDPattern.MatchString(id) {
 			continue
 		}
-		out = append(out, FileRef{ID: id, Name: fileName(id)})
+		name := fileName(id)
+		out = append(out, FileRef{ID: id, Name: name, Image: ImageMIME(name) != ""})
 	}
 	return out
 }

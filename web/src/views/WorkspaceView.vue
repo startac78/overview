@@ -1,7 +1,16 @@
 <script setup lang="ts">
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from "vue";
 import { api, ApiError } from "../api";
-import type { AIModel, Conversation, ConversationSummary, DiscoveredModel } from "../api";
+import type {
+  AIModel,
+  Conversation,
+  ConversationFile,
+  ConversationSummary,
+  DiscoveredModel,
+  ProjectCreated,
+  ProjectFile,
+  ProjectInfo,
+} from "../api";
 import { renderChatMarkdown } from "../markdown/chat";
 import { elapsedSeconds, formatElapsed, isAbort, pendingHint } from "../workspace/pending";
 import {
@@ -13,8 +22,21 @@ import {
   removeMention,
 } from "../workspace/docpicker";
 import type { DocOption, Mention } from "../workspace/docpicker";
-import { MAX_FILES, addFiles, filesOf, formatBytes } from "../workspace/attach";
+import {
+  IMAGE_ACCEPT,
+  MAX_FILES,
+  addFiles,
+  filesOf,
+  formatBytes,
+  releaseAttachment,
+  toOutgoing,
+} from "../workspace/attach";
 import type { Attachment } from "../workspace/attach";
+import { groupConversations, messageMeta, projectLabel, utcOffsetMinutes } from "../workspace/projects";
+import ProjectAgent from "../components/ProjectAgent.vue";
+import ProjectHistory from "../components/ProjectHistory.vue";
+import ProjectKnowledge from "../components/ProjectKnowledge.vue";
+import ProjectPromote from "../components/ProjectPromote.vue";
 
 const activeTab = ref("chat");
 const tabs = [
@@ -89,10 +111,12 @@ const canRetry = computed(() => {
   return !busy.value && msgs.length > 0 && msgs[msgs.length - 1].role === "user";
 });
 
-// Text files attached to the message being written: chosen with the button,
-// dropped on the input, or pasted. They are read here and sent as text.
+// Files attached to the message being written: chosen with the button, dropped
+// on the input, or pasted (a screenshot from the clipboard works too). Text is
+// sent as text; pictures are shrunk here when large and sent as base64.
 const FILE_ACCEPT =
-  ".md,.markdown,.txt,.csv,.tsv,.json,.yaml,.yml,.toml,.ini,.conf,.log,.xml,.html,.css,.sql,.sh,.go,.py,.js,.ts,.java,.c,.h,.cpp,.rs,text/*";
+  ".md,.markdown,.txt,.csv,.tsv,.json,.yaml,.yml,.toml,.ini,.conf,.log,.xml,.html,.css,.sql,.sh,.go,.py,.js,.ts,.java,.c,.h,.cpp,.rs,text/*," +
+  IMAGE_ACCEPT;
 const files = ref<Attachment[]>([]);
 const attachError = ref("");
 const dragging = ref(false);
@@ -142,6 +166,8 @@ async function onPaste(e: ClipboardEvent) {
 }
 
 function removeFile(i: number) {
+  const gone = files.value[i];
+  if (gone) releaseAttachment(gone);
   files.value = files.value.filter((_, k) => k !== i);
   attachError.value = "";
 }
@@ -425,6 +451,7 @@ function upsert(c: Conversation | ConversationSummary) {
     created: c.created,
     updated: c.updated,
     status: c.status,
+    ...(c.project ? { project: c.project } : {}),
   };
   const next = conversations.value.filter((x) => x.id !== c.id);
   next.push(summary);
@@ -498,7 +525,9 @@ async function send(retry = false) {
   const sentRefs = retry ? [] : refs.value.slice();
   const sentFiles = retry ? [] : files.value.slice();
   // The draft (text, documents and files) is put back if nothing was stored.
+  let restored = false;
   const restoreDraft = () => {
+    restored = true;
     input.value = text;
     refs.value = sentRefs;
     files.value = sentFiles;
@@ -526,7 +555,17 @@ async function send(retry = false) {
         content: text,
         at: new Date().toISOString(),
         ...(sentRefs.length ? { refs: sentRefs.map((r) => r.path) } : {}),
-        ...(sentFiles.length ? { files: sentFiles.map((f, i) => ({ id: String(i), name: f.name })) } : {}),
+        ...(sentFiles.length
+          ? {
+              files: sentFiles.map(
+                (f, i): ConversationFile => ({
+                  id: String(i),
+                  name: f.name,
+                  ...(f.image ? { image: true, url: f.image.url } : {}),
+                }),
+              ),
+            }
+          : {}),
       });
       input.value = "";
       refs.value = [];
@@ -541,7 +580,7 @@ async function send(retry = false) {
       activeModelId.value,
       signal,
       sentRefs.map((r) => r.path),
-      sentFiles.map((f) => ({ name: f.name, content: f.content })),
+      sentFiles.map(toOutgoing),
     );
     active.value = res.conversation;
     upsert(res.conversation);
@@ -569,12 +608,135 @@ async function send(retry = false) {
       restoreDraft();
     }
   } finally {
+    // Once stored, the pictures are shown from the server; free the local previews.
+    if (!restored) sentFiles.forEach(releaseAttachment);
     stopClock();
     controller = undefined;
     busy.value = false;
     if (!unmounted) await scrollToEnd();
   }
 }
+
+// ---- Projects: sessions grouped by project, rename, promote, save ----------
+const projects = ref<ProjectInfo[]>([]);
+const projectsRoot = ref("AI-Workspace/PROJECTS");
+const tabProject = ref(""); // the project the Knowledge, History and Agent tabs show
+const promoting = ref(false);
+const renamingId = ref("");
+const renameText = ref("");
+const notice = ref("");
+let noticeTimer: ReturnType<typeof setTimeout> | undefined;
+
+const groups = computed(() => groupConversations(conversations.value, projects.value));
+const activeProject = computed(() => projects.value.find((p) => p.path === active.value?.project) ?? null);
+const canPromote = computed(() => !!active.value && !active.value.project && !busy.value);
+const canSave = computed(() => !!active.value && !!active.value.project && active.value.messages.length > 0 && !busy.value);
+
+function say(text: string) {
+  notice.value = text;
+  if (noticeTimer) clearTimeout(noticeTimer);
+  noticeTimer = setTimeout(() => (notice.value = ""), 6000);
+}
+
+async function loadProjects() {
+  try {
+    const r = await api.listProjects();
+    projects.value = r.projects;
+    projectsRoot.value = r.root;
+    if (!projects.value.some((p) => p.path === tabProject.value)) {
+      tabProject.value = active.value?.project && projects.value.some((p) => p.path === active.value?.project)
+        ? active.value.project
+        : (projects.value[0]?.path ?? "");
+    }
+  } catch {
+    /* projects are optional: the chat keeps working without the list */
+  }
+}
+
+// The tabs follow the conversation: opening a project's conversation shows that project.
+watch(
+  () => active.value?.project,
+  (p) => {
+    if (p && projects.value.some((x) => x.path === p)) tabProject.value = p;
+  },
+);
+
+function startRename(c: { id: string; title: string }) {
+  if (busy.value) return;
+  renamingId.value = c.id;
+  renameText.value = c.title;
+}
+
+async function commitRename() {
+  const id = renamingId.value;
+  if (!id) return;
+  renamingId.value = "";
+  const title = renameText.value.trim();
+  const current = conversations.value.find((c) => c.id === id);
+  if (!title || title === current?.title) return;
+  try {
+    const c = await api.renameConversation(id, title);
+    upsert(c);
+    if (active.value?.id === id) active.value = { ...active.value, title: c.title, updated: c.updated };
+  } catch (e) {
+    setError(e);
+  }
+}
+
+function onPromoted(r: ProjectCreated) {
+  promoting.value = false;
+  if (r.conversation) {
+    active.value = r.conversation;
+    upsert(r.conversation);
+  }
+  tabProject.value = r.project.path;
+  void loadProjects();
+  say(`프로젝트 "${r.project.name}"을(를) 만들었습니다. 이 대화에는 이제 프로젝트 문서가 함께 전달됩니다.`);
+}
+
+async function saveHistory() {
+  const conv = active.value;
+  if (!conv || !canSave.value) return;
+  clearError();
+  try {
+    const r = await api.saveConversation(conv.id, utcOffsetMinutes());
+    say(`work-history에 저장했습니다: ${r.path}`);
+    void loadProjects();
+  } catch (e) {
+    setError(e);
+  }
+}
+
+async function leaveProject() {
+  const conv = active.value;
+  if (!conv?.project || busy.value) return;
+  if (!window.confirm("이 대화를 프로젝트에서 뺄까요? 프로젝트 문서는 그대로 남습니다.")) return;
+  try {
+    const c = await api.setConversationProject(conv.id, "");
+    active.value = c;
+    upsert(c);
+  } catch (e) {
+    setError(e);
+  }
+}
+
+function useDocument(f: ProjectFile) {
+  if (refsFull.value || refs.value.some((r) => r.path === f.path)) {
+    activeTab.value = "chat";
+    return;
+  }
+  refs.value = [...refs.value, { path: f.path, title: f.title || projectLabel(f.path) }];
+  activeTab.value = "chat";
+}
+
+async function openFromTab(id: string) {
+  activeTab.value = "chat";
+  await select(id);
+}
+
+onBeforeUnmount(() => {
+  if (noticeTimer) clearTimeout(noticeTimer);
+});
 
 onMounted(async () => {
   void nextTick(resizeInput);
@@ -586,6 +748,7 @@ onMounted(async () => {
   await loadModels();
   void loadDiscovered(false); // not awaited: the conversation list must not wait for the provider
   try {
+    void loadProjects();
     conversations.value = await api.listConversations();
     const saved = recall();
     const target = conversations.value.find((c) => c.id === saved) ?? conversations.value[0];
@@ -630,22 +793,57 @@ onMounted(async () => {
           <p>No conversations yet</p>
           <span>Project discussions will appear here.</span>
         </div>
-        <ul v-else class="wsc-list">
-          <li v-for="c in conversations" :key="c.id" class="wsc-item" :class="{ current: active?.id === c.id }">
-            <button class="wsc-item-main" :title="c.title" @click="select(c.id)">
-              <span class="wsc-item-title">{{ c.title }}</span>
-              <span class="wsc-item-time">{{ formatTime(c.updated) }}</span>
-            </button>
-            <button class="wsc-item-del" title="Delete" aria-label="Delete conversation" @click="removeConversation(c)">
-              ×
-            </button>
-          </li>
-        </ul>
+        <div v-else class="wsc-groups">
+          <section v-for="g in groups" :key="g.key || '_none'" class="wsc-group">
+            <div class="wsc-group-head" :title="g.key || ''">
+              <span class="wsc-group-name">{{ g.key ? g.label : "프로젝트 없음" }}</span>
+              <span v-if="g.missing" class="wsc-group-flag" title="Project folder not found">?</span>
+            </div>
+            <ul class="wsc-list">
+              <li v-for="c in g.items" :key="c.id" class="wsc-item" :class="{ current: active?.id === c.id }">
+                <input
+                  v-if="renamingId === c.id"
+                  v-model="renameText"
+                  class="wsc-rename"
+                  maxlength="120"
+                  aria-label="Conversation title"
+                  autofocus
+                  @keydown.enter.prevent="commitRename"
+                  @keydown.esc.prevent="renamingId = ''"
+                  @blur="commitRename"
+                />
+                <button v-else class="wsc-item-main" :title="c.title" @click="select(c.id)" @dblclick="startRename(c)">
+                  <span class="wsc-item-title">{{ c.title }}</span>
+                  <span class="wsc-item-time">{{ formatTime(c.updated) }}</span>
+                </button>
+                <button v-if="renamingId !== c.id" class="wsc-item-del" title="Rename" aria-label="Rename conversation" @click="startRename(c)">
+                  ✎
+                </button>
+                <button v-if="renamingId !== c.id" class="wsc-item-del" title="Delete" aria-label="Delete conversation" @click="removeConversation(c)">
+                  ×
+                </button>
+              </li>
+            </ul>
+          </section>
+        </div>
       </aside>
 
       <main class="workspace-main">
         <template v-if="activeTab === 'chat'">
           <div class="wsc-chat">
+            <div v-if="active" class="wsc-convbar">
+              <span class="wsc-convtitle" :title="active.title">{{ active.title }}</span>
+              <span v-if="active.project" class="wsc-projchip" :title="active.project">
+                {{ activeProject?.name ?? projectLabel(active.project) }}
+              </span>
+              <span class="wsc-spacer"></span>
+              <button v-if="canPromote" type="button" class="wsc-link" @click="promoting = true">프로젝트로 승격</button>
+              <button v-if="canSave" type="button" class="wsc-link" @click="saveHistory">work-history에 저장</button>
+              <button v-if="active.project" type="button" class="wsc-link" :disabled="busy" @click="leaveProject">
+                프로젝트에서 빼기
+              </button>
+            </div>
+            <div v-if="notice" class="wsc-notice" role="status">{{ notice }}</div>
             <div class="wsc-modelbar">
               <label class="wsc-model-label" for="wsc-model">Model</label>
               <select
@@ -726,14 +924,25 @@ onMounted(async () => {
                 class="wsc-msg"
                 :class="m.role"
               >
-                <div class="wsc-role">
-                  {{ m.role === "user" ? "You" : "Assistant" }}<template v-if="m.model"> · {{ m.model }}</template>
-                </div>
+                <div class="wsc-role">{{ messageMeta(m) }}</div>
                 <!-- Replies are Markdown from a model: rendered and sanitized. Your own messages stay plain text. -->
                 <div v-if="m.role === 'assistant'" class="wsc-body wsc-md" v-html="renderChatMarkdown(m.content)"></div>
                 <div v-else class="wsc-body">{{ m.content }}</div>
-                <div v-if="m.role === 'user' && (m.refs?.length || m.files?.length)" class="wsc-refs">
-                  <span v-for="f in m.files" :key="f.id" class="wsc-ref file" :title="f.name">{{ f.name }}</span>
+                <div v-if="m.role === 'user' && m.files?.some((f) => f.image)" class="wsc-thumbs">
+                  <template v-for="f in m.files" :key="f.id">
+                    <a
+                      v-if="f.image"
+                      :href="f.url || api.conversationFileUrl(active!.id, f.id)"
+                      target="_blank"
+                      rel="noopener"
+                      :title="f.name"
+                    >
+                      <img :src="f.url || api.conversationFileUrl(active!.id, f.id)" :alt="f.name" loading="lazy" />
+                    </a>
+                  </template>
+                </div>
+                <div v-if="m.role === 'user' && (m.refs?.length || m.files?.some((f) => !f.image))" class="wsc-refs">
+                  <span v-for="f in m.files?.filter((x) => !x.image)" :key="f.id" class="wsc-ref file" :title="f.name">{{ f.name }}</span>
                   <span v-for="p in m.refs" :key="p" class="wsc-ref" :title="p">{{ docLabel(p) }}</span>
                 </div>
               </div>
@@ -798,6 +1007,7 @@ onMounted(async () => {
                     class="wsc-chip file"
                     :title="f.name + ' · ' + formatBytes(f.size)"
                   >
+                    <img v-if="f.image?.url" class="wsc-chip-img" :src="f.image.url" alt="" />
                     {{ f.name }} <small>{{ formatBytes(f.size) }}</small>
                     <button type="button" :aria-label="'Remove ' + f.name" @click="removeFile(i)">×</button>
                   </span>
@@ -808,7 +1018,7 @@ onMounted(async () => {
                   ref="textareaEl"
                   v-model="input"
                   rows="3"
-                  placeholder="Ask about your project…  Type @ for a document, or drop a file here."
+                  placeholder="Ask about your project…  Type @ for a document, or drop or paste a file or screenshot."
                   :disabled="busy || !canChat"
                   @keydown="onKeydown"
                   @input="updateMention"
@@ -831,7 +1041,7 @@ onMounted(async () => {
                   <button
                     type="button"
                     class="wsc-tool wsc-filebtn"
-                    title="Attach a text file"
+                    title="Attach a text file or a picture"
                     :disabled="busy || !canChat || filesFull"
                     @click="pickFiles"
                   >
@@ -849,49 +1059,74 @@ onMounted(async () => {
               </form>
             </div>
             <div class="wsc-hint">
-              Enter to send · Shift+Enter for a new line · @ for a document · drop or paste a text file
+              Enter to send · Shift+Enter for a new line · @ for a document · drop or paste a file or screenshot
             </div>
           </div>
         </template>
 
-        <div v-else-if="activeTab === 'knowledge'" class="workspace-placeholder">
-          <h2>Knowledge</h2>
-          <p>Search and reference your Markdown knowledge base.</p>
-          <span>Knowledge integration is planned for the next phase.</span>
-        </div>
+        <ProjectKnowledge
+          v-else-if="activeTab === 'knowledge'"
+          :projects="projects"
+          :selected="tabProject"
+          @select="tabProject = $event"
+          @reference="useDocument"
+        />
 
-        <div v-else-if="activeTab === 'agent'" class="workspace-placeholder">
-          <h2>Agent</h2>
-          <p>Plan and execute scoped development tasks.</p>
-          <span>Agent integration is planned for a later phase.</span>
-        </div>
+        <ProjectAgent
+          v-else-if="activeTab === 'agent'"
+          :projects="projects"
+          :selected="tabProject"
+          @select="tabProject = $event"
+        />
 
-        <div v-else class="workspace-placeholder">
-          <h2>History</h2>
-          <p>Review conversations and project development history.</p>
-          <span>History integration is planned for a later phase.</span>
-        </div>
+        <ProjectHistory
+          v-else
+          :conversations="conversations"
+          :projects="projects"
+          :selected="tabProject"
+          @select="tabProject = $event"
+          @open="openFromTab"
+        />
       </main>
 
       <aside class="workspace-context">
         <div class="workspace-section-heading">PROJECT CONTEXT</div>
         <section class="workspace-context-card">
+          <div class="workspace-context-title">Project</div>
+          <template v-if="active?.project">
+            <p>{{ activeProject?.name ?? projectLabel(active.project) }}</p>
+            <span>{{ activeProject?.type ?? "" }} {{ activeProject?.status ?? "" }}</span>
+          </template>
+          <template v-else>
+            <p>속한 프로젝트 없음</p>
+            <span>승격하면 프로젝트 문서가 대화에 함께 전달됩니다.</span>
+          </template>
+        </section>
+        <section class="workspace-context-card">
           <div class="workspace-context-title">Knowledge Base</div>
-          <p>Markdown notes</p>
-          <span>Not connected yet</span>
+          <p>{{ activeProject ? activeProject.files.length - activeProject.history + " documents" : "Markdown notes" }}</p>
+          <span>{{ activeProject ? "PROJECT · CURRENT-STATE · HANDOFF" : "@로 문서를 참조할 수 있습니다." }}</span>
         </section>
         <section class="workspace-context-card">
           <div class="workspace-context-title">Development</div>
-          <p>Project history</p>
-          <span>Not connected yet</span>
+          <p>{{ activeProject ? activeProject.history + " saved conversations" : "Project history" }}</p>
+          <span>{{ activeProject ? "work-history" : "저장하면 여기에 쌓입니다." }}</span>
         </section>
         <section class="workspace-context-card">
           <div class="workspace-context-title">Agent Status</div>
           <p>Execution environment</p>
-          <span>Not connected yet</span>
+          <span>Briefing only · execution planned</span>
         </section>
       </aside>
     </div>
+    <ProjectPromote
+      v-if="promoting && active"
+      :conversation="active"
+      :model="activeModelName"
+      :root="projectsRoot"
+      @close="promoting = false"
+      @created="onPromoted"
+    />
   </div>
 </template>
 
@@ -909,6 +1144,90 @@ onMounted(async () => {
 }
 .wsc-new:hover:not(:disabled) {
   background: var(--bg-hover);
+}
+.wsc-groups {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+.wsc-group-head {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 2px 10px;
+  color: var(--text-faint);
+  font-size: var(--text-xs);
+  letter-spacing: 0.03em;
+}
+.wsc-group-name {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.wsc-group-flag {
+  color: #c0392b;
+}
+.wsc-rename {
+  flex: 1;
+  min-width: 0;
+  margin: 3px 6px;
+  padding: 5px 8px;
+  border: 1px solid var(--accent);
+  border-radius: 6px;
+  background: transparent;
+  color: var(--text);
+  font: inherit;
+  font-size: var(--text-sm);
+}
+.wsc-convbar {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 2px 2px 8px;
+}
+.wsc-convtitle {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-weight: 600;
+}
+.wsc-projchip {
+  flex: none;
+  padding: 1px 9px;
+  border: 1px solid var(--accent);
+  border-radius: 999px;
+  color: var(--accent);
+  font-size: var(--text-xs);
+}
+.wsc-notice {
+  margin: 0 2px 8px;
+  padding: 6px 10px;
+  border-radius: 8px;
+  background: var(--accent-soft);
+  font-size: var(--text-sm);
+}
+.wsc-thumbs {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  justify-content: flex-end;
+}
+.wsc-thumbs img {
+  display: block;
+  max-width: 220px;
+  max-height: 160px;
+  border: 1px solid var(--border-strong);
+  border-radius: 8px;
+  object-fit: contain;
+  background: color-mix(in srgb, var(--text) 5%, transparent);
+}
+.wsc-chip-img {
+  width: 22px;
+  height: 22px;
+  margin-right: 4px;
+  border-radius: 4px;
+  object-fit: cover;
+  vertical-align: middle;
 }
 .wsc-list {
   list-style: none;

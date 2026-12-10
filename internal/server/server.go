@@ -267,6 +267,12 @@ func (s *Server) routes() {
 	s.mux.HandleFunc("GET "+base+"/ai/conversations/{id}", s.handleConversationGet)
 	s.mux.HandleFunc("DELETE "+base+"/ai/conversations/{id}", s.handleConversationDelete)
 	s.mux.HandleFunc("POST "+base+"/ai/conversations/{id}/messages", s.handleConversationMessage)
+	s.mux.HandleFunc("GET "+base+"/ai/conversations/{id}/files/{file}", s.handleConversationFile)
+	s.mux.HandleFunc("PATCH "+base+"/ai/conversations/{id}", s.handleConversationPatch)
+	s.mux.HandleFunc("POST "+base+"/ai/conversations/{id}/save", s.handleConversationSave)
+	s.mux.HandleFunc("GET "+base+"/ai/projects", s.handleProjectList)
+	s.mux.HandleFunc("POST "+base+"/ai/projects", s.handleProjectCreate)
+	s.mux.HandleFunc("POST "+base+"/ai/projects/draft", s.handleProjectDraft)
 	s.mux.HandleFunc("GET "+base+"/settings/ai", s.handleGetAISettings)
 	s.mux.HandleFunc("PUT "+base+"/settings/ai", s.handleSaveAISettings)
 

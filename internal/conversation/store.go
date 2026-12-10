@@ -30,8 +30,9 @@
 //
 // A user message that references Overview documents carries them in the marker
 // as refs=<percent-encoded path>,<...>; the document contents are not copied.
-// Uploaded text files are saved under <id>.files/ and listed as
-// files=<percent-encoded file id>,<...>.
+// Uploaded text files and images are saved under <id>.files/ and listed as
+// files=<percent-encoded file id>,<...>. An assistant message records how long
+// the model took as took=<milliseconds>.
 //
 // Messages are delimited only by the HTML comment marker, so message bodies may
 // contain headings, "---" or code fences freely. A body line that itself starts
@@ -53,6 +54,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -86,6 +88,10 @@ const (
 	MaxFilesPerMessage = 3
 	MaxFileBytes       = 200 << 10
 
+	// Images count toward MaxFilesPerMessage. The browser shrinks pictures
+	// before sending, so this limit is a backstop, not the normal case.
+	MaxImageBytes = 1 << 20
+
 	trashDirName = ".trash"
 	markerPrefix = "<!-- overview:message "
 )
@@ -97,6 +103,9 @@ type Summary struct {
 	Created time.Time `json:"created"`
 	Updated time.Time `json:"updated"`
 	Status  string    `json:"status"`
+	// Project is the Overview folder of the project this conversation belongs
+	// to (see project.go). Empty for a conversation that was never linked.
+	Project string `json:"project,omitempty"`
 }
 
 // Message is a single user or assistant turn. System prompts are never stored.
@@ -110,8 +119,11 @@ type Message struct {
 	// Refs are the paths of Overview documents the user attached to this
 	// message. Empty for assistant messages and for messages without any.
 	Refs []string `json:"refs,omitempty"`
-	// Files are the text files uploaded with this message.
+	// Files are the text files and images uploaded with this message.
 	Files []FileRef `json:"files,omitempty"`
+	// TookMs is how long the model took to answer, in milliseconds, measured by
+	// the server. Only assistant messages carry it; older ones do not.
+	TookMs int64 `json:"tookMs,omitempty"`
 }
 
 // Conversation is a Summary together with its messages.
@@ -123,7 +135,7 @@ type Conversation struct {
 var (
 	idPattern     = regexp.MustCompile(`^[0-9A-HJKMNP-TV-Z]{26}$`)
 	escapePattern = regexp.MustCompile(`^\\*` + regexp.QuoteMeta(strings.TrimSpace(markerPrefix)))
-	markerPattern = regexp.MustCompile(`^<!-- overview:message role=(user|assistant) at=(\S+)(?: model=(\S+))?(?: refs=(\S+))?(?: files=(\S+))? -->$`)
+	markerPattern = regexp.MustCompile(`^<!-- overview:message role=(user|assistant) at=(\S+)(?: model=(\S+))?(?: refs=(\S+))?(?: files=(\S+))?(?: took=(\d{1,12}))? -->$`)
 	modelUnsafe   = regexp.MustCompile(`[^A-Za-z0-9._:/@+\-]`)
 )
 
@@ -234,6 +246,12 @@ func (s *Store) AppendWithModel(id, role, content, model string) (Conversation, 
 	return s.appendMessage(id, role, content, model, nil, nil)
 }
 
+// AppendReply adds an assistant message and records which model wrote it and
+// how long it took. A zero or negative duration records nothing.
+func (s *Store) AppendReply(id, content, model string, took time.Duration) (Conversation, error) {
+	return s.appendFull(id, RoleAssistant, content, model, nil, nil, took)
+}
+
 // AppendUser adds a user message that references Overview documents by path.
 // The paths are cleaned (blank and duplicate entries dropped); more than
 // MaxRefsPerMessage, or a path that is too long or has control characters, is
@@ -287,6 +305,10 @@ func CleanRefs(refs []string) ([]string, error) {
 }
 
 func (s *Store) appendMessage(id, role, content, model string, refs []string, files []NewFile) (Conversation, error) {
+	return s.appendFull(id, role, content, model, refs, files, 0)
+}
+
+func (s *Store) appendFull(id, role, content, model string, refs []string, files []NewFile, took time.Duration) (Conversation, error) {
 	if role != RoleUser && role != RoleAssistant {
 		return Conversation{}, core.Invalidf("role must be %q or %q", RoleUser, RoleAssistant)
 	}
@@ -316,11 +338,18 @@ func (s *Store) appendMessage(id, role, content, model string, refs []string, fi
 	if role != RoleUser {
 		refs, files = nil, nil
 	}
+	var tookMs int64
+	if role == RoleAssistant && took > 0 {
+		tookMs = took.Milliseconds()
+		if tookMs < 1 {
+			tookMs = 1
+		}
+	}
 	saved, err := s.saveFiles(c, files)
 	if err != nil {
 		return Conversation{}, err
 	}
-	c.Messages = append(c.Messages, Message{Role: role, Content: content, At: now, Model: cleanModel(model), Refs: refs, Files: saved})
+	c.Messages = append(c.Messages, Message{Role: role, Content: content, At: now, Model: cleanModel(model), Refs: refs, Files: saved, TookMs: tookMs})
 	c.Updated = now
 	if err := s.write(c); err != nil {
 		s.removeFiles(id, saved) // do not leave uploads of a message that was not stored
@@ -438,6 +467,9 @@ func render(c Conversation) []byte {
 	fmt.Fprintf(&b, "updated: %s\n", quote(c.Updated.UTC().Format(time.RFC3339)))
 	b.WriteString("type: conversation\n")
 	fmt.Fprintf(&b, "status: %s\n", c.Status)
+	if c.Project != "" {
+		fmt.Fprintf(&b, "project: %s\n", quote(c.Project))
+	}
 	b.WriteString("---\n\n# Conversation\n")
 	for _, m := range c.Messages {
 		heading := "User"
@@ -464,7 +496,11 @@ func render(c Conversation) []byte {
 			}
 			filesAttr = " files=" + strings.Join(esc, ",")
 		}
-		fmt.Fprintf(&b, "\n%srole=%s at=%s%s%s%s -->\n## %s\n\n", markerPrefix, m.Role, m.At.UTC().Format(time.RFC3339), modelAttr, refsAttr, filesAttr, heading)
+		tookAttr := ""
+		if m.TookMs > 0 {
+			tookAttr = fmt.Sprintf(" took=%d", m.TookMs)
+		}
+		fmt.Fprintf(&b, "\n%srole=%s at=%s%s%s%s%s -->\n## %s\n\n", markerPrefix, m.Role, m.At.UTC().Format(time.RFC3339), modelAttr, refsAttr, filesAttr, tookAttr, heading)
 		for _, line := range strings.Split(m.Content, "\n") {
 			if escapePattern.MatchString(line) {
 				line = `\` + line
@@ -530,6 +566,13 @@ func parseHeader(lines []string, id string) (Summary, int, error) {
 			kind = val
 		case "status":
 			sum.Status = val
+		case "project":
+			// A value that does not decode only loses the link; it must never
+			// make the conversation unreadable.
+			var p string
+			if json.Unmarshal([]byte(val), &p) == nil {
+				sum.Project, _ = CleanProjectPath(p)
+			}
 		}
 	}
 	if end < 0 {
@@ -592,6 +635,9 @@ func parse(id string, data []byte) (Conversation, error) {
 				return Conversation{}, fmt.Errorf("conversation %s: bad message time", id)
 			}
 			cur = &Message{Role: m[1], At: at.UTC(), Model: m[3], Refs: parseRefs(m[4]), Files: parseFiles(m[5])}
+			if m[6] != "" {
+				cur.TookMs, _ = strconv.ParseInt(m[6], 10, 64)
+			}
 			i++ // skip the "## Role" heading that follows the marker
 			continue
 		}
